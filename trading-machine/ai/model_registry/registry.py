@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum, unique
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from core.domain.identifiers import ModelId
 from core.domain.primitives import UnixNanos
@@ -61,7 +61,7 @@ class ValidationResult:
     out_of_sample_metrics: dict[str, float] = field(default_factory=dict)
     notes: tuple[str, ...] = ()
 
-    MIN_FOLDS: int = 8
+    MIN_FOLDS: ClassVar[int] = 8
 
     @property
     def passed(self) -> bool:

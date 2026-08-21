@@ -25,7 +25,7 @@ from typing import Any
 
 from core.clock import Clock
 from core.domain.enums import CloseType, OrderStatus, PositionSide
-from core.domain.identifiers import ClientOrderId, PositionId, derive_id
+from core.domain.identifiers import ClientOrderId, PositionId, StrategyId, derive_id
 from core.domain.primitives import Price, Quantity
 from core.domain.trading import Fill, Order, OrderIntent, Position, RiskDecision, TradeRecord
 from core.events import Event, EventType, MessageBus, Severity
@@ -297,15 +297,10 @@ class ExecutionEngine:
     def _apply_position(self, fill: Fill, correlation: str) -> None:
         """Fold a fill into the position, realising PnL on the closed portion."""
         instrument = self._cache.instrument(fill.instrument_id)
-        strategy_id = (
-            order.strategy_id
-            if (order := self._cache.order(fill.client_order_id)) is not None
-            else PositionSide.FLAT  # type: ignore[assignment]
-        )
-        from core.domain.identifiers import StrategyId
-
-        if not isinstance(strategy_id, StrategyId):
-            strategy_id = StrategyId("EXTERNAL")
+        order = self._cache.order(fill.client_order_id)
+        # A fill for an order we do not know is still exposure. Attribute it to
+        # EXTERNAL rather than dropping it.
+        strategy_id = order.strategy_id if order is not None else StrategyId("EXTERNAL")
 
         existing = self._cache.position_for(fill.instrument_id, strategy_id)
         signed = fill.quantity.value * Decimal(fill.side.sign)

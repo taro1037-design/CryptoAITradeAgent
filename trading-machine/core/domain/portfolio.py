@@ -69,8 +69,32 @@ class Portfolio(DomainModel):
         return total
 
     @property
+    def position_value(self) -> Decimal:
+        """Signed mark-to-market value of open positions.
+
+        Cash is debited for the full notional when a position opens and credited
+        when it closes, so equity must add the position's *market value* back — not
+        merely its unrealized PnL. Adding only the PnL under-reports equity by the
+        entire cost basis, which then propagates into drawdown, leverage, and every
+        risk check that reads them.
+
+        Positions whose economics reconciliation could not prove are excluded: we
+        know the size but not the cost basis, and a mark against an unknown entry is
+        not a number worth carrying into a limit check.
+        """
+        return sum(
+            (
+                p.signed_quantity * mark
+                for p in self.open_positions
+                if p.economics_proven and (mark := self.marks.get(p.instrument_id)) is not None
+            ),
+            Decimal(0),
+        )
+
+    @property
     def equity(self) -> Decimal:
-        return self.cash + self.unrealized_pnl
+        """Cash plus the mark-to-market value of open positions."""
+        return self.cash + self.position_value
 
     @property
     def gross_exposure(self) -> Decimal:

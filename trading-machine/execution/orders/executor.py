@@ -159,11 +159,12 @@ class PositionExecutor:
                 self._check_trailing_stop,
                 self._check_take_profit,
             ):
+                # Each barrier returns immediately via _begin_shutdown, so at most
+                # one can fire per tick. Without the early return, two barriers
+                # could both trigger and the executor would issue two exit orders.
                 triggered = check(mark_price)
                 if triggered is not None:
                     return self._begin_shutdown(triggered)
-                if self.status is not ExecutorStatus.RUNNING:
-                    return None
 
         triggered = self._check_time_limit()
         if triggered is not None:

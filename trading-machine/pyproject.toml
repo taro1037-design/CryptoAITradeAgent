@@ -60,7 +60,7 @@ plugins = ["pydantic.mypy"]
 exclude = ["^build/"]
 
 [[tool.mypy.overrides]]
-module = ["ccxt.*", "pandas.*"]
+module = ["ccxt.*", "pandas.*", "yaml.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]

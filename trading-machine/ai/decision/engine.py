@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any
+from typing import Any, ClassVar
 
 from core.domain.advisory import AdvisoryPacket
 from core.domain.enums import RegimeState, SignalDirection
@@ -46,7 +46,8 @@ class ScoreWeights:
     risk: float = 0.10
     advisory: float = 0.10
 
-    MAX_ADVISORY_WEIGHT: float = 0.25
+    # A hard ceiling on how much of a decision AI output may ever be.
+    MAX_ADVISORY_WEIGHT: ClassVar[float] = 0.25
 
     def __post_init__(self) -> None:
         for name in ("signal", "model", "regime", "liquidity", "risk", "advisory"):

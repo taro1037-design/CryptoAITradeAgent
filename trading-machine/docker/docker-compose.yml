@@ -1,0 +1,42 @@
+services:
+  paper:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: base
+    image: trading-machine:latest
+    container_name: tm-paper
+    env_file:
+      - ../.env
+    environment:
+      # Paper is the default and the only mode this compose file enables.
+      TM_ENVIRONMENT: PAPER
+      LIVE_TRADING_ENABLED: "false"
+    volumes:
+      - ../configs:/app/configs:ro
+      - tm-storage:/app/storage
+    command: ["paper", "--cycles", "20"]
+    restart: unless-stopped
+
+  # Research runs are one-shot; they must not restart and re-run on exit.
+  research:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: dev
+    image: trading-machine:dev
+    container_name: tm-research
+    env_file:
+      - ../.env
+    environment:
+      TM_ENVIRONMENT: RESEARCH
+      LIVE_TRADING_ENABLED: "false"
+    volumes:
+      - ../configs:/app/configs:ro
+      - tm-storage:/app/storage
+    command: ["backtest", "--bars", "3000"]
+    restart: "no"
+    profiles: ["research"]
+
+volumes:
+  tm-storage:

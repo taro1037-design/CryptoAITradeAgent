@@ -64,6 +64,11 @@ class _DecimalValue:
 
     __slots__ = ("_precision", "_value")
 
+    # Declared for the type checker. Assigned via object.__setattr__ in __init__
+    # because __setattr__ is overridden to enforce immutability.
+    _value: Decimal
+    _precision: int
+
     _ALLOW_NEGATIVE: bool = True
     _ALLOW_ZERO: bool = True
 

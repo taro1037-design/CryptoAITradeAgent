@@ -185,9 +185,10 @@ class MarketDataProvider(ABC):
     async def fetch_ticker(self, instrument_id: InstrumentId) -> Tick: ...
 
     @abstractmethod
-    async def stream_candles(
+    def stream_candles(
         self, instrument_ids: Sequence[InstrumentId], timeframe: str
-    ) -> AsyncIterator[Candle]: ...
+    ) -> AsyncIterator[Candle]:
+        """Stream closed bars. Implementations are async generators."""
 
     async def fetch_funding_rate(self, instrument_id: InstrumentId) -> FundingRate | None:
         """Perpetual funding. ``None`` where the instrument has none."""
@@ -244,9 +245,10 @@ class OrderBookProvider(ABC):
     ) -> OrderBook: ...
 
     @abstractmethod
-    async def stream_order_book(
+    def stream_order_book(
         self, instrument_ids: Sequence[InstrumentId], *, depth: int = 20
-    ) -> AsyncIterator[OrderBook]: ...
+    ) -> AsyncIterator[OrderBook]:
+        """Stream book snapshots. Implementations are async generators."""
 
 
 class NewsItem:

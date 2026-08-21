@@ -1,0 +1,47 @@
+# Default configuration. Paper trading; live requires an explicit opt-in.
+environment: PAPER
+live_trading_enabled: false
+config_version: "1"
+seed: 42
+starting_cash: "100000"
+quote_currency: USDT
+log_level: INFO
+
+data:
+  venue: binance
+  symbols: ["BTC/USDT", "ETH/USDT"]
+  timeframe: 1h
+  # Must exceed 1.5x the bar interval or every order is denied as stale.
+  staleness_deadline_ns: 7200000000000  # 2h
+  max_book_depth: 20
+  rate_limit_per_minute: 1200
+
+risk:
+  max_gross_exposure: "100000"
+  max_net_exposure: "50000"
+  max_exposure_per_instrument: "25000"
+  max_exposure_per_cluster: "50000"
+  max_concurrent_positions: 5
+  max_notional_per_order: "10000"
+  min_notional_per_order: "10"
+  max_account_leverage: "1"
+  daily_loss_limit_pct: "0.02"
+  max_drawdown_pct: "0.10"
+  max_orders_per_minute_per_strategy: 10
+  max_data_staleness_ns: 7200000000000  # 2h, matching the 1h timeframe
+  # A hard ceiling, deliberately redundant with every other limit.
+  live_notional_cap: "1000"
+
+execution:
+  liquidity_consumption: true
+  max_book_participation: "0.25"
+  default_maker_fee: "0.0005"
+  default_taker_fee: "0.001"
+
+ai:
+  # Off by default. Every strategy must work without it.
+  enabled: false
+  provider: "null"
+  advisory_ttl_ns: 3600000000000
+  min_conviction: 0.3
+  require_citations: true

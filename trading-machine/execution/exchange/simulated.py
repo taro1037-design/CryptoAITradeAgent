@@ -217,11 +217,16 @@ class SimulatedVenue(VenuePort):
         if remaining <= 0:
             return
 
+        # A limit order with no price cannot be matched; treat it as unfillable
+        # rather than crashing on the missing price.
+        limit_price = resting.request.limit_price
+        if limit_only and limit_price is None:
+            return
         outcome = self._fill_model.fill_against_book(
             book,
             side,
             remaining,
-            limit_price=resting.request.limit_price.value if limit_only else None,
+            limit_price=limit_price.value if (limit_only and limit_price) else None,
             maker_fee=instrument.maker_fee,
             taker_fee=instrument.taker_fee,
         )

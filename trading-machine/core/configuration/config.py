@@ -70,7 +70,9 @@ class RiskConfig(_Config):
     max_orders_per_minute_global: int = Field(default=60, ge=1)
 
     # data health
-    max_data_staleness_ns: int = Field(default=60 * SECOND_NS, gt=0)
+    # Sized for the default 1h timeframe: bars are routinely an interval old, so
+    # the deadline must exceed the interval or every order is denied as stale.
+    max_data_staleness_ns: int = Field(default=2 * 3600 * SECOND_NS, gt=0)
     max_clock_drift_warn_ns: int = Field(default=2 * SECOND_NS, gt=0)
     max_clock_drift_halt_ns: int = Field(default=10 * SECOND_NS, gt=0)
 
@@ -111,7 +113,7 @@ class DataConfig(_Config):
     timeframe: str = "1h"
     catalog_path: Path = Path("./storage/catalog")
     max_book_depth: int = Field(default=20, ge=1)
-    staleness_deadline_ns: int = Field(default=60 * SECOND_NS, gt=0)
+    staleness_deadline_ns: int = Field(default=2 * 3600 * SECOND_NS, gt=0)
     rate_limit_per_minute: int = Field(default=1200, ge=1)
 
 
@@ -183,6 +185,39 @@ class AppConfig(_Config):
     log_level: str = "INFO"
     state_path: Path = Path("./storage/state")
     journal_path: Path = Path("./storage/journal")
+
+    @model_validator(mode="after")
+    def _check_staleness_matches_timeframe(self) -> Self:
+        """A staleness deadline shorter than the bar interval denies every order.
+
+        Bars are only as fresh as their interval: on a 1h timeframe, data is
+        routinely 59 minutes old and that is normal, not stale. Pairing it with a
+        60-second deadline produces a system where every intent is refused for
+        STALE_DATA and nothing ever trades — a misconfiguration that looks like a
+        working system with no signals. Fail at construction instead.
+        """
+        from data.market.ccxt_adapter import timeframe_to_ns
+
+        try:
+            interval_ns = timeframe_to_ns(self.data.timeframe)
+        except ValueError as exc:
+            raise ValueError(f"invalid data.timeframe: {exc}") from exc
+
+        minimum = int(interval_ns * 1.5)
+        if self.risk.max_data_staleness_ns < minimum:
+            raise ValueError(
+                f"risk.max_data_staleness_ns ({self.risk.max_data_staleness_ns / 1e9:.0f}s) "
+                f"is shorter than 1.5x the {self.data.timeframe} bar interval "
+                f"({minimum / 1e9:.0f}s). Every order would be denied for stale data. "
+                "Raise the deadline or shorten the timeframe."
+            )
+        if self.data.staleness_deadline_ns < minimum:
+            raise ValueError(
+                f"data.staleness_deadline_ns is shorter than 1.5x the "
+                f"{self.data.timeframe} bar interval; the cache would mark every "
+                "snapshot stale"
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_live_gate(self) -> Self:

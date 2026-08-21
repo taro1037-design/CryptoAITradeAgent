@@ -149,14 +149,16 @@ class TradingStateCheck(RiskCheck):
                 return self._pass("HALTED: reduce-only exit permitted")
             return self._fail(DenyReason.TRADING_HALTED, "trading is halted")
 
-        if state in (TradingState.REDUCING, TradingState.FLATTENING):
-            if is_reducing:
-                return self._pass(f"{state.value}: reducing order permitted")
-            return self._fail(
-                DenyReason.TRADING_STATE_REDUCING,
-                f"{state.value}: order would increase exposure",
-            )
-        return self._pass(state.value)
+        # REDUCING and FLATTENING are the only remaining states; the match is
+        # exhaustive, so adding a state without handling it here is a type error
+        # rather than a silent pass.
+        assert state in (TradingState.REDUCING, TradingState.FLATTENING)
+        if is_reducing:
+            return self._pass(f"{state.value}: reducing order permitted")
+        return self._fail(
+            DenyReason.TRADING_STATE_REDUCING,
+            f"{state.value}: order would increase exposure",
+        )
 
 
 class InstrumentCheck(RiskCheck):

@@ -245,7 +245,9 @@ def audit_feature_set(
         return report
 
     for definition in feature_set.definitions:
-        series = FeatureSet._series(candles, definition.source)
+        series: list[float] = [
+            float(v) for v in FeatureSet._series(candles, definition.source)
+        ]
         report.features_checked += 1
         report.lookahead_findings.extend(
             audit_lookahead(

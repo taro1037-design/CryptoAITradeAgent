@@ -283,7 +283,7 @@ class DecisionJournal:
         ]
         if len(rows) < min_entries:
             return ()
-        return tuple(rows)  # type: ignore[arg-type]
+        return tuple(rows)
 
     def calibration(self) -> dict[str, Any]:
         """Whether conviction means anything.

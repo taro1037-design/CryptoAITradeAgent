@@ -410,6 +410,9 @@ class TestPosition:
 
 class TestPortfolio:
     def test_equity_exposure_and_drawdown(self, btc_id: InstrumentId, t0: UnixNanos) -> None:
+        # A coherent portfolio: started with 200,000, bought 2 BTC at 50,000, so
+        # cash is debited the full 100,000 cost basis. Equity must add the
+        # position's market value back, not merely its unrealized PnL.
         pos = Position(
             position_id=PositionId("p1"),
             instrument_id=btc_id,
@@ -425,13 +428,85 @@ class TestPortfolio:
             cash=Decimal(100_000),
             positions=(pos,),
             marks={btc_id: Decimal(51_000)},
-            peak_equity=Decimal(110_000),
+            peak_equity=Decimal(210_000),
         )
         assert pf.unrealized_pnl == Decimal(2000)
-        assert pf.equity == Decimal(102_000)
+        assert pf.position_value == Decimal(102_000)
+        assert pf.equity == Decimal(202_000)  # 100,000 cash + 102,000 marked
         assert pf.gross_exposure == Decimal(102_000)
         assert pf.net_exposure == Decimal(102_000)
-        assert pf.drawdown == Decimal(8000) / Decimal(110_000)
+        assert pf.drawdown == Decimal(8000) / Decimal(210_000)
+
+    def test_equity_matches_first_principles_for_a_round_trip(
+        self, btc_id: InstrumentId, t0: UnixNanos
+    ) -> None:
+        """Start 100k, buy 1 BTC at 50k, mark to 51k -> equity must be 101k."""
+        pos = Position(
+            position_id=PositionId("p1"),
+            instrument_id=btc_id,
+            strategy_id=StrategyId("s-v1"),
+            side=PositionSide.LONG,
+            quantity=Quantity("1", 4),
+            avg_entry_price=Price("50000", 2),
+            ts_opened=t0,
+            ts_last_update=t0,
+        )
+        pf = Portfolio(
+            ts=t0,
+            cash=Decimal(50_000),  # debited for the position
+            positions=(pos,),
+            marks={btc_id: Decimal(51_000)},
+            peak_equity=Decimal(100_000),
+        )
+        assert pf.equity == Decimal(101_000)
+
+    def test_short_equity_matches_first_principles(
+        self, btc_id: InstrumentId, t0: UnixNanos
+    ) -> None:
+        """Start 100k, short 1 BTC at 50k (cash credited), mark to 49k -> 101k."""
+        pos = Position(
+            position_id=PositionId("p1"),
+            instrument_id=btc_id,
+            strategy_id=StrategyId("s-v1"),
+            side=PositionSide.SHORT,
+            quantity=Quantity("1", 4),
+            avg_entry_price=Price("50000", 2),
+            ts_opened=t0,
+            ts_last_update=t0,
+        )
+        pf = Portfolio(
+            ts=t0,
+            cash=Decimal(150_000),
+            positions=(pos,),
+            marks={btc_id: Decimal(49_000)},
+            peak_equity=Decimal(100_000),
+        )
+        assert pf.equity == Decimal(101_000)
+
+    def test_unproven_positions_do_not_contribute_to_equity(
+        self, btc_id: InstrumentId, t0: UnixNanos
+    ) -> None:
+        # We know the size but not the cost basis; a mark against an unknown entry
+        # is not a number worth carrying into a limit check.
+        pos = Position(
+            position_id=PositionId("p1"),
+            instrument_id=btc_id,
+            strategy_id=StrategyId("s-v1"),
+            side=PositionSide.LONG,
+            quantity=Quantity("1", 4),
+            avg_entry_price=Price("50000", 2),
+            ts_opened=t0,
+            ts_last_update=t0,
+            economics_proven=False,
+        )
+        pf = Portfolio(
+            ts=t0,
+            cash=Decimal(50_000),
+            positions=(pos,),
+            marks={btc_id: Decimal(51_000)},
+            peak_equity=Decimal(100_000),
+        )
+        assert pf.equity == Decimal(50_000)
 
     def test_drawdown_is_never_negative(self, t0: UnixNanos) -> None:
         pf = Portfolio(ts=t0, cash=Decimal(200), peak_equity=Decimal(100))

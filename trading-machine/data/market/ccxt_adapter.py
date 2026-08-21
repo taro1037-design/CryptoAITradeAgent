@@ -436,7 +436,10 @@ def _precision_digits(value: Any, *, default: int) -> int:
         return default
     if dec >= 1 and dec == dec.to_integral_value():
         return min(int(dec), 18)
-    return min(max(-dec.normalize().as_tuple().exponent, 0), 18)
+    exponent = dec.normalize().as_tuple().exponent
+    if not isinstance(exponent, int):
+        return default  # NaN or Infinity reports a string exponent
+    return min(max(-exponent, 0), 18)
 
 
 def _tick_size(value: Any, digits: int) -> Decimal:
