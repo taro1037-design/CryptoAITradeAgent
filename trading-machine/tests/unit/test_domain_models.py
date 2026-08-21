@@ -483,11 +483,13 @@ class TestPortfolio:
         )
         assert pf.equity == Decimal(101_000)
 
-    def test_unproven_positions_do_not_contribute_to_equity(
+    def test_unproven_position_carries_market_value_but_no_pnl(
         self, btc_id: InstrumentId, t0: UnixNanos
     ) -> None:
-        # We know the size but not the cost basis; a mark against an unknown entry
-        # is not a number worth carrying into a limit check.
+        # V-08: market value is quantity x mark and needs no cost basis, so an
+        # unproven position belongs in equity. Only *PnL* needs the entry price,
+        # and that stays excluded. Counting the position in gross_exposure while
+        # dropping it from equity reported a 1x book as 50x leverage.
         pos = Position(
             position_id=PositionId("p1"),
             instrument_id=btc_id,
@@ -506,15 +508,20 @@ class TestPortfolio:
             marks={btc_id: Decimal(51_000)},
             peak_equity=Decimal(100_000),
         )
-        assert pf.equity == Decimal(50_000)
+        assert pf.equity == Decimal(50_000) + Decimal(51_000)
+        assert pf.unrealized_pnl == Decimal(0)
+        assert pf.unproven_positions == (pos,)
 
     def test_drawdown_is_never_negative(self, t0: UnixNanos) -> None:
         pf = Portfolio(ts=t0, cash=Decimal(200), peak_equity=Decimal(100))
         assert pf.drawdown == Decimal(0)
 
-    def test_unmarked_positions_excluded_from_exposure(
+    def test_unmarked_position_still_counts_toward_exposure(
         self, btc_id: InstrumentId, t0: UnixNanos
     ) -> None:
+        # V-01: skipping unmarked positions made the exposure limits silently
+        # stop existing. The entry price is stale, but stale-and-nonzero is a
+        # limit that still binds, and the position is flagged as unmarked.
         pos = Position(
             position_id=PositionId("p1"),
             instrument_id=btc_id,
@@ -526,7 +533,14 @@ class TestPortfolio:
             ts_last_update=t0,
         )
         pf = Portfolio(ts=t0, cash=Decimal(100), positions=(pos,), marks={})
-        assert pf.gross_exposure == Decimal(0)
+        assert pf.gross_exposure == Decimal(100_000)
+        assert pf.net_exposure == Decimal(100_000)
+        assert pf.exposure_for(btc_id) == Decimal(100_000)
+        assert pf.unmarked_positions == (pos,)
+        assert pf.unmarked_exposure == Decimal(100_000)
+        assert not pf.is_fully_priced
+        # PnL is not fabricated from the fallback price.
+        assert pf.unrealized_pnl == Decimal(0)
 
 
 class TestAdvisoryContainment:

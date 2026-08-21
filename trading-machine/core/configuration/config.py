@@ -83,6 +83,12 @@ class RiskConfig(_Config):
     regime_extreme_percentile: float = Field(default=0.98, gt=0, lt=1)
     regime_elevated_size_multiplier: Decimal = Field(default=Decimal("0.5"), ge=0, le=1)
 
+    # An open position with no mark is valued at its entry price so that it still
+    # counts against the exposure limits (V-01). That price is stale by
+    # construction, so by default the engine also declines to add new risk until
+    # the book is fully priced again. Set False only with a deliberate reason.
+    block_new_risk_when_unmarked: bool = True
+
     # protections
     stoploss_guard_count: int = Field(default=3, ge=1)
     stoploss_guard_window_ns: int = Field(default=3600 * SECOND_NS, gt=0)

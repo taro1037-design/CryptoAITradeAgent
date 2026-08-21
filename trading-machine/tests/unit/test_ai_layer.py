@@ -17,7 +17,12 @@ from ai.analysts.agents import (
 )
 from ai.decision.engine import DecisionEngine, ScoreWeights
 from ai.decision.gate import AdvisoryGate, RejectionReason
-from ai.memory.journal import DecisionJournal, OutcomeState
+from ai.memory.journal import (
+    DecisionJournal,
+    OutcomeAttribution,
+    OutcomeEvidence,
+    OutcomeState,
+)
 from ai.model_registry.registry import (
     DeploymentStatus,
     ModelRegistry,
@@ -698,10 +703,31 @@ class TestDecisionJournal:
             journal.resolve(
                 DecisionId(f"d{i}"), ts_resolved=T0, realised_pnl=Decimal(1),
                 realised_return=ret, holding_ns=HOUR,
+                evidence=OutcomeEvidence(),
             )
         calibration = journal.calibration()
-        assert calibration["0.6-1.0"]["count"] == 2
-        assert calibration["0.6-1.0"]["hit_rate"] == 1.0
+        assert calibration["buckets"]["0.6-1.0"]["count"] == 2
+        assert calibration["buckets"]["0.6-1.0"]["hit_rate"] == 1.0
+        assert calibration["scored"] == 3
+
+    def test_calibration_excludes_outcomes_that_did_not_test_the_decision(
+        self, btc_id: InstrumentId
+    ) -> None:
+        # V-04: a loss caused by a bad fill is not a failed forecast, and counting
+        # it as one teaches the system that its high-conviction calls are noise.
+        journal = DecisionJournal()
+        journal.record(_record("d0", btc_id, SignalDirection.LONG, conviction=0.9))
+        journal.resolve(
+            DecisionId("d0"), ts_resolved=T0, realised_pnl=Decimal(-1),
+            realised_return=-0.02, holding_ns=HOUR,
+            evidence=OutcomeEvidence(slippage_bps=300.0, expected_slippage_bps=5.0),
+        )
+        calibration = journal.calibration()
+        assert calibration["scored"] == 0
+        assert calibration["excluded"]["BAD_EXECUTION"] == 1
+        entry = journal.get(DecisionId("d0"))
+        assert entry is not None
+        assert entry.attribution is OutcomeAttribution.BAD_EXECUTION
 
     def test_advisory_contribution_is_measured(self, btc_id: InstrumentId) -> None:
         # The comparison that decides whether the AI plane earns its place.

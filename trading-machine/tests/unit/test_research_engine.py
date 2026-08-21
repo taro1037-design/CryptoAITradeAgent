@@ -556,7 +556,10 @@ class TestMetrics:
 
 class TestWalkForward:
     def test_rolling_folds_are_disjoint_and_ordered(self) -> None:
-        folds = rolling_folds(2000, train_bars=800, validate_bars=200, trade_bars=200, purge_bars=50)
+        folds = rolling_folds(
+            2000, train_bars=800, validate_bars=200, trade_bars=200,
+            warmup_bars=50, purge_bars=50,
+        )
         assert len(folds) >= 3
         for fold in folds:
             assert fold.train[1] + fold.purge_bars <= fold.validate[0]
@@ -564,7 +567,8 @@ class TestWalkForward:
 
     def test_expanding_folds_grow_the_train_window(self) -> None:
         folds = expanding_folds(
-            2000, initial_train_bars=600, validate_bars=200, trade_bars=200, purge_bars=20
+            2000, initial_train_bars=600, validate_bars=200, trade_bars=200,
+            warmup_bars=20, purge_bars=20,
         )
         train_ends = [f.train[1] for f in folds]
         assert train_ends == sorted(train_ends)
@@ -593,7 +597,8 @@ class TestWalkForward:
             return {"sortino": 1.0, "trade_count": 40}
 
         folds = rolling_folds(
-            len(bars), train_bars=1000, validate_bars=300, trade_bars=300, purge_bars=50
+            len(bars), train_bars=1000, validate_bars=300, trade_bars=300,
+            warmup_bars=50, purge_bars=50,
         )
         run_walk_forward(bars, folds, fit_and_select=fit_and_select, evaluate=evaluate)
         assert len(per_fold_seen) == len(folds)
@@ -608,7 +613,8 @@ class TestWalkForward:
             return {"sortino": next(scores, 0.0), "trade_count": 40}
 
         folds = rolling_folds(
-            len(bars), train_bars=800, validate_bars=200, trade_bars=200, purge_bars=20
+            len(bars), train_bars=800, validate_bars=200, trade_bars=200,
+            warmup_bars=20, purge_bars=20,
         )[:4]
         result = run_walk_forward(
             bars, folds, fit_and_select=lambda t, v: {}, evaluate=evaluate

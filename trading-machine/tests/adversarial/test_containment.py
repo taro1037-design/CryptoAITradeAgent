@@ -422,7 +422,8 @@ class TestModelsCannotTrainOnTestData:
         from research.walk_forward.harness import rolling_folds
 
         for fold in rolling_folds(
-            3000, train_bars=1000, validate_bars=300, trade_bars=300, purge_bars=50
+            3000, train_bars=1000, validate_bars=300, trade_bars=300,
+            warmup_bars=50, purge_bars=50,
         ):
             assert fold.train[1] + fold.purge_bars <= fold.validate[0]
             assert fold.validate[1] + fold.purge_bars <= fold.trade[0]

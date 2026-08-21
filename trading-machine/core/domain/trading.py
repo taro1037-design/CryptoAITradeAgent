@@ -347,6 +347,15 @@ class Order(DomainModel):
 
     client_order_id: ClientOrderId
     intent_id: IntentId
+    decision_id: DecisionId | None = Field(
+        default=None,
+        description=(
+            "The decision this order serves. None only for an order adopted from "
+            "the venue, which by definition no local decision produced. Carrying "
+            "it here is what lets a fill be traced back to the reasoning that "
+            "caused it without joining through the intent table."
+        ),
+    )
     strategy_id: StrategyId
     instrument_id: InstrumentId
     side: OrderSide
@@ -408,6 +417,7 @@ class Order(DomainModel):
             client_order_id=client_order_id
             or ClientOrderId.derive(intent.strategy_id, intent.intent_id, 0),
             intent_id=intent.intent_id,
+            decision_id=intent.decision_id,
             strategy_id=intent.strategy_id,
             instrument_id=intent.instrument_id,
             side=intent.side,

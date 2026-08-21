@@ -28,6 +28,7 @@ __all__ = [
     "ExposureCheck",
     "InstrumentCheck",
     "LeverageCheck",
+    "MarkIntegrityCheck",
     "MaxPositionsCheck",
     "NotionalCheck",
     "PrecisionCheck",
@@ -414,6 +415,42 @@ class ExposureCheck(RiskCheck):
             "within exposure limits",
             observed=float(projected_gross),
             limit=float(config.max_gross_exposure),
+        )
+
+
+class MarkIntegrityCheck(RiskCheck):
+    """Refuse to add risk to a book that is not fully priced.
+
+    ``Portfolio.valuation_price`` falls back to the entry price for a position with
+    no mark, so the exposure limits keep binding instead of silently evaporating
+    (V-01). But an entry price is not a valuation: it does not move, so a position
+    carried at entry can be far larger — or smaller — than the number every limit
+    is being compared against. The exposure checks downstream are therefore
+    working from a figure they cannot vouch for.
+
+    Adding new risk on top of that is the part worth refusing. Reducing is always
+    allowed: the way out of an unpriced book is to hold or shrink it, never to
+    have the exit denied because the mark is missing.
+    """
+
+    name = "mark_integrity"
+
+    def evaluate(self, ctx: CheckContext) -> tuple[CheckResult, Quantity | None]:
+        if not ctx.config.block_new_risk_when_unmarked:
+            return self._pass("mark integrity enforcement disabled by config")
+        unmarked = ctx.portfolio.unmarked_positions
+        if not unmarked:
+            return self._pass("all open positions marked")
+        gross_delta, _ = ExposureCheck._exposure_delta(ctx)
+        if gross_delta <= 0:
+            return self._pass(f"{len(unmarked)} unmarked, order reduces exposure")
+        symbols = ", ".join(sorted(str(p.instrument_id) for p in unmarked)[:5])
+        return self._fail(
+            DenyReason.UNMARKED_EXPOSURE,
+            f"{len(unmarked)} open position(s) have no mark ({symbols}); "
+            f"{ctx.portfolio.unmarked_exposure:.2f} of exposure is valued at entry price",
+            observed=float(ctx.portfolio.unmarked_exposure),
+            limit=0.0,
         )
 
 

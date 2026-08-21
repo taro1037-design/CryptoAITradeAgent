@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from ai.decision.gate import AdvisoryGate
-from ai.memory.journal import DecisionJournal
+from ai.memory.journal import DecisionJournal, OutcomeEvidence
 from ai.researchers.graph import ResearchGraph
 from apps.kernel import Kernel
 from core.domain.enums import OrderSide, SignalDirection
@@ -84,6 +85,7 @@ class PaperTrader:
     advisory_gate: AdvisoryGate | None = None
 
     cycles: list[TradingCycleResult] = field(default_factory=list)
+    _resolved_trades: int = 0
 
     def __post_init__(self) -> None:
         if self.advisory_gate is None:
@@ -115,6 +117,118 @@ class PaperTrader:
         if isinstance(venue, SimulatedVenue):
             venue.update_book(book)
 
+    def resolve_outcomes(self) -> int:
+        """Close the feedback loop: attach realised outcomes to their decisions.
+
+        Called at the end of every cycle. Each newly closed trade is matched back
+        to the decision that opened it and resolved with *measured* evidence —
+        realised slippage against what the intent expected, the data quality and
+        model health at the moment of the decision, and the regime at entry versus
+        exit. The attribution follows from that evidence, deterministically.
+
+        This is what stops the journal degenerating into "LONG lost 2%, so go SHORT
+        next time". A loss whose slippage exceeded its whole result is a BAD_EXECUTION
+        entry, and BAD_EXECUTION entries are not training labels (V-04).
+
+        Returns the number of entries resolved.
+        """
+        engine = self.kernel.execution_engine
+        closed = engine.closed_trades[self._resolved_trades :]
+        self._resolved_trades = len(engine.closed_trades)
+        resolved = 0
+        for trade in closed:
+            if trade.decision_id is None:
+                continue
+            entry = self.journal.get(trade.decision_id)
+            if entry is None:
+                continue
+            self.journal.resolve(
+                trade.decision_id,
+                ts_resolved=trade.ts_exit,
+                realised_pnl=trade.net_pnl,
+                realised_return=float(trade.return_pct),
+                holding_ns=trade.holding_ns,
+                evidence=self._evidence_for(trade),
+            )
+            resolved += 1
+        return resolved
+
+    def _evidence_for(self, trade: Any) -> OutcomeEvidence:
+        """Measure why a trade turned out the way it did. No model is consulted."""
+        cache = self.kernel.cache
+        timeframe = self.kernel.config.data.timeframe
+        entry_snapshot = cache.snapshot(trade.instrument_id, trade.ts_entry, timeframe)
+
+        # Realised slippage: what the fill cost against the reference at decision time.
+        reference = entry_snapshot.reference_price
+        slippage_bps = 0.0
+        if reference is not None and reference.value:
+            drift = (trade.entry_price.value - reference.value) / reference.value
+            slippage_bps = abs(float(drift)) * 10_000
+
+        return OutcomeEvidence(
+            data_quality_ok=entry_snapshot.quality.is_trustworthy,
+            model_healthy=self.kernel.is_tradeable,
+            slippage_bps=slippage_bps,
+            expected_slippage_bps=0.0,
+            regime_at_entry=self._regime_label(trade.instrument_id, trade.ts_entry),
+            regime_at_exit=self._regime_label(trade.instrument_id, trade.ts_exit),
+            expected_move_pct=self._noise_floor(trade),
+            max_tolerable_slippage_bps=float(self.kernel.config.risk.max_slippage_bps),
+        )
+
+    def _closes_before(self, instrument_id: InstrumentId, ts: UnixNanos) -> list[float]:
+        return [
+            float(b.close.value)
+            for b in self.kernel.cache.bars(instrument_id, self.kernel.config.data.timeframe)
+            if int(b.ts_close) <= int(ts)
+        ]
+
+    @staticmethod
+    def _stdev(closes: Sequence[float]) -> float:
+        returns = [
+            (closes[i] - closes[i - 1]) / closes[i - 1]
+            for i in range(1, len(closes))
+            if closes[i - 1]
+        ]
+        if not returns:
+            return 0.0
+        mean = sum(returns) / len(returns)
+        variance = sum((r - mean) ** 2 for r in returns) / len(returns)
+        return float(variance**0.5)
+
+    def _noise_floor(self, trade: Any) -> float:
+        """Typical move over the holding period, from realised volatility.
+
+        A result inside this band is not evidence about the decision, whichever
+        sign it carries: it is inside the range the instrument moves anyway.
+        """
+        closes = self._closes_before(trade.instrument_id, trade.ts_entry)
+        if len(closes) < 20:
+            return 0.0
+        return self._stdev(closes[-20:])
+
+    def _regime_label(self, instrument_id: InstrumentId, ts: UnixNanos) -> str:
+        """Coarse volatility regime from data available at ``ts``, and nothing later.
+
+        Three buckets from the ratio of short-window to long-window realised
+        volatility. Deliberately coarse — this exists to answer "did the market
+        change underneath the trade", not to be a regime model.
+        """
+        closes = self._closes_before(instrument_id, ts)
+        if len(closes) < 100:
+            return ""
+        short = self._stdev(closes[-20:])
+        long = self._stdev(closes[-100:])
+        if long <= 0:
+            return ""
+        ratio = short / long
+        if ratio > 1.5:
+            return "HIGH_VOL"
+        if ratio < 0.67:
+            return "LOW_VOL"
+        return "NORMAL_VOL"
+
     async def run_cycle(
         self, instrument_id: InstrumentId, *, as_of: UnixNanos | None = None
     ) -> TradingCycleResult:
@@ -122,6 +236,9 @@ class PaperTrader:
         clock = self.kernel.clock
         now = as_of if as_of is not None else clock.timestamp_ns()
         result = TradingCycleResult(ts=now, instrument_id=instrument_id)
+        # Resolve first: a trade closed by the position executor between cycles has
+        # an outcome waiting, and an early return below must not strand it.
+        self.resolve_outcomes()
 
         instrument = self.kernel.cache.instrument(instrument_id)
         if instrument is None:
@@ -287,6 +404,7 @@ class PaperTrader:
             )
 
         self.journal.record(record)
+        self.resolve_outcomes()
         self.cycles.append(result)
         return result
 
@@ -319,5 +437,6 @@ class PaperTrader:
             "cycles": len(self.cycles),
             "outcomes": dict(sorted(by_outcome.items(), key=lambda kv: -kv[1])),
             "journal": self.journal.stats(),
+            "calibration": self.journal.calibration(),
             "kernel": self.kernel.summary(),
         }

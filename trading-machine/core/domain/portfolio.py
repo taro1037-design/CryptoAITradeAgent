@@ -58,8 +58,53 @@ class Portfolio(DomainModel):
                 return p
         return None
 
+    def valuation_price(self, position: Position) -> Decimal:
+        """The price used to value a position, and never zero.
+
+        A missing mark used to mean the position vanished from every exposure
+        total: ``gross_exposure`` skipped it, so ten unmarked positions reported
+        zero exposure and the gross limit silently stopped existing. That is
+        fail-open, and it is reachable — a position adopted by reconciliation in
+        an instrument the data plane never subscribed to has no mark at all.
+
+        Falling back to the entry price is stale, but stale-and-nonzero is a
+        limit that still binds. The staleness is not swallowed: the position also
+        lands in ``unmarked_positions``, and ``MarkIntegrityCheck`` refuses new
+        risk while any exist (V-01).
+        """
+        mark = self.marks.get(position.instrument_id)
+        return mark if mark is not None else position.avg_entry_price.value
+
+    @property
+    def unmarked_positions(self) -> tuple[Position, ...]:
+        """Open positions with no current mark. Valued at entry, trusted for nothing."""
+        return tuple(p for p in self.open_positions if p.instrument_id not in self.marks)
+
+    @property
+    def unmarked_exposure(self) -> Decimal:
+        """Exposure carried at fallback prices. Non-zero means the book is not fully priced."""
+        return sum(
+            (p.quantity.value * p.avg_entry_price.value for p in self.unmarked_positions),
+            Decimal(0),
+        )
+
+    @property
+    def unproven_positions(self) -> tuple[Position, ...]:
+        """Open positions whose cost basis reconciliation could not prove."""
+        return tuple(p for p in self.open_positions if not p.economics_proven)
+
+    @property
+    def is_fully_priced(self) -> bool:
+        return not self.unmarked_positions
+
     @property
     def unrealized_pnl(self) -> Decimal:
+        """Mark-to-market PnL. Requires both a real mark and a proven cost basis.
+
+        Unlike market value, PnL is *not* recoverable without the entry price, and
+        the entry-price fallback would make it identically zero — a fabricated
+        number. Unmarked or unproven positions are excluded here on purpose.
+        """
         total = Decimal(0)
         for p in self.open_positions:
             mark = self.marks.get(p.instrument_id)
@@ -70,7 +115,7 @@ class Portfolio(DomainModel):
 
     @property
     def position_value(self) -> Decimal:
-        """Signed mark-to-market value of open positions.
+        """Signed market value of open positions.
 
         Cash is debited for the full notional when a position opens and credited
         when it closes, so equity must add the position's *market value* back — not
@@ -78,33 +123,27 @@ class Portfolio(DomainModel):
         entire cost basis, which then propagates into drawdown, leverage, and every
         risk check that reads them.
 
-        Positions whose economics reconciliation could not prove are excluded: we
-        know the size but not the cost basis, and a mark against an unknown entry is
-        not a number worth carrying into a limit check.
+        Market value is ``signed_quantity x price`` and needs no cost basis, so
+        ``economics_proven`` does not gate it (it gates ``unrealized_pnl``, which
+        genuinely cannot be computed without an entry price). Excluding unproven
+        positions here while counting them in ``gross_exposure`` reported a
+        1x book as 50x leverage (V-08).
         """
         return sum(
-            (
-                p.signed_quantity * mark
-                for p in self.open_positions
-                if p.economics_proven and (mark := self.marks.get(p.instrument_id)) is not None
-            ),
+            (p.signed_quantity * self.valuation_price(p) for p in self.open_positions),
             Decimal(0),
         )
 
     @property
     def equity(self) -> Decimal:
-        """Cash plus the mark-to-market value of open positions."""
+        """Cash plus the market value of open positions."""
         return self.cash + self.position_value
 
     @property
     def gross_exposure(self) -> Decimal:
-        """Sum of absolute position notionals. Unmarked positions are skipped."""
+        """Sum of absolute position notionals. Every open position counts."""
         return sum(
-            (
-                p.quantity.value * mark
-                for p in self.open_positions
-                if (mark := self.marks.get(p.instrument_id)) is not None
-            ),
+            (p.quantity.value * self.valuation_price(p) for p in self.open_positions),
             Decimal(0),
         )
 
@@ -112,20 +151,13 @@ class Portfolio(DomainModel):
     def net_exposure(self) -> Decimal:
         """Signed sum of position notionals."""
         return sum(
-            (
-                p.quantity.value * mark * p.side.sign
-                for p in self.open_positions
-                if (mark := self.marks.get(p.instrument_id)) is not None
-            ),
+            (p.signed_quantity * self.valuation_price(p) for p in self.open_positions),
             Decimal(0),
         )
 
     def exposure_for(self, instrument_id: InstrumentId) -> Decimal:
         p = self.position_for(instrument_id)
-        mark = self.marks.get(instrument_id)
-        if p is None or mark is None:
-            return Decimal(0)
-        return p.quantity.value * mark
+        return Decimal(0) if p is None else p.quantity.value * self.valuation_price(p)
 
     @property
     def leverage(self) -> Decimal:

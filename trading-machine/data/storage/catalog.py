@@ -20,6 +20,7 @@ import itertools
 import json
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,29 @@ from core.domain.market import Candle, Instrument
 from core.domain.primitives import Price, Quantity, UnixNanos
 from data.market.interfaces import HistoricalDataProvider
 
-__all__ = ["DataCatalog", "DataQualityReport"]
+__all__ = ["ConflictingBarError", "DataCatalog", "DataQualityReport"]
+
+
+class ConflictingBarError(ValueError):
+    """Two bars claim the same instrument, timeframe and open time with different OHLCV.
+
+    One of them is wrong and the catalog cannot tell which. Dropping the second
+    silently — the original behaviour — meant a corrupted feed, a mismatched
+    venue mapping, or a timezone-shifted import produced a catalog that looked
+    clean and a backtest that was quietly built on the wrong prices (V-02).
+    """
+
+    def __init__(self, kept: Candle, rejected: Candle) -> None:
+        self.kept = kept
+        self.rejected = rejected
+        super().__init__(
+            f"conflicting bar for {kept.instrument_id} {kept.timeframe} "
+            f"at {kept.ts_event.to_iso()}: stored "
+            f"O{kept.open} H{kept.high} L{kept.low} C{kept.close} V{kept.volume}, "
+            f"incoming "
+            f"O{rejected.open} H{rejected.high} L{rejected.low} "
+            f"C{rejected.close} V{rejected.volume}"
+        )
 
 
 class DataQualityReport:
@@ -40,8 +63,8 @@ class DataQualityReport:
     """
 
     __slots__ = (
-        "bars_expected", "bars_present", "duplicate_count", "gap_count",
-        "instrument_id", "largest_gap_ns", "non_ok_quality", "timeframe",
+        "bars_expected", "bars_present", "conflict_count", "duplicate_count",
+        "gap_count", "instrument_id", "largest_gap_ns", "non_ok_quality", "timeframe",
     )
 
     def __init__(
@@ -55,6 +78,7 @@ class DataQualityReport:
         largest_gap_ns: int,
         duplicate_count: int,
         non_ok_quality: dict[str, int],
+        conflict_count: int = 0,
     ) -> None:
         self.instrument_id = instrument_id
         self.timeframe = timeframe
@@ -63,6 +87,7 @@ class DataQualityReport:
         self.gap_count = gap_count
         self.largest_gap_ns = largest_gap_ns
         self.duplicate_count = duplicate_count
+        self.conflict_count = conflict_count
         self.non_ok_quality = non_ok_quality
 
     @property
@@ -75,7 +100,12 @@ class DataQualityReport:
 
     @property
     def is_clean(self) -> bool:
-        return self.gap_count == 0 and self.duplicate_count == 0 and not self.non_ok_quality
+        return (
+            self.gap_count == 0
+            and self.duplicate_count == 0
+            and self.conflict_count == 0
+            and not self.non_ok_quality
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +117,7 @@ class DataQualityReport:
             "gap_count": self.gap_count,
             "largest_gap_ns": self.largest_gap_ns,
             "duplicate_count": self.duplicate_count,
+            "conflict_count": self.conflict_count,
             "non_ok_quality": self.non_ok_quality,
             "is_clean": self.is_clean,
         }
@@ -107,12 +138,18 @@ class DataCatalog(HistoricalDataProvider):
     rest of the system depends on.
     """
 
-    def __init__(self, root: Path | str | None = None) -> None:
+    def __init__(
+        self, root: Path | str | None = None, *, on_conflict: str = "raise"
+    ) -> None:
+        if on_conflict not in ("raise", "keep_first"):
+            raise ValueError(f"on_conflict must be 'raise' or 'keep_first', got {on_conflict!r}")
+        self._on_conflict = on_conflict
         self._root = Path(root) if root is not None else None
         self._bars: dict[tuple[InstrumentId, str], list[Candle]] = defaultdict(list)
         self._instruments: dict[InstrumentId, Instrument] = {}
-        self._seen: set[tuple[InstrumentId, str, int]] = set()
+        self._seen: dict[tuple[InstrumentId, str, int], Candle] = {}
         self._duplicates = 0
+        self._conflicts: list[tuple[Candle, Candle]] = []
         if self._root is not None:
             self._root.mkdir(parents=True, exist_ok=True)
 
@@ -120,11 +157,29 @@ class DataCatalog(HistoricalDataProvider):
     def add_instrument(self, instrument: Instrument) -> None:
         self._instruments[instrument.instrument_id] = instrument
 
+    @staticmethod
+    def _content(candle: Candle) -> tuple[Decimal, Decimal, Decimal, Decimal, Decimal]:
+        """The economic content of a bar: what two bars must agree on to be the same bar."""
+        return (
+            candle.open.value,
+            candle.high.value,
+            candle.low.value,
+            candle.close.value,
+            candle.volume.value,
+        )
+
     def write_candles(self, candles: Iterable[Candle]) -> int:
-        """Append bars. Returns the number newly stored (duplicates are skipped).
+        """Append bars. Returns the number newly stored.
 
         A forming bar is never stored: the catalog holds facts, and a bar that has
         not closed is not one yet.
+
+        A repeat of a bar we already hold is skipped and counted. A bar that
+        *disagrees* with one we hold is not a duplicate — it is a contradiction,
+        and by default it raises ``ConflictingBarError`` rather than being dropped
+        on the floor (V-02). Construct the catalog with ``on_conflict="keep_first"``
+        to ingest a knowingly-messy feed; the conflicts are still recorded and
+        still make the quality report dirty.
         """
         written = 0
         for candle in candles:
@@ -132,10 +187,16 @@ class DataCatalog(HistoricalDataProvider):
                 continue
             key = (candle.instrument_id, candle.timeframe)
             dedup = (candle.instrument_id, candle.timeframe, int(candle.ts_event))
-            if dedup in self._seen:
-                self._duplicates += 1
+            existing = self._seen.get(dedup)
+            if existing is not None:
+                if self._content(existing) == self._content(candle):
+                    self._duplicates += 1
+                    continue
+                self._conflicts.append((existing, candle))
+                if self._on_conflict == "raise":
+                    raise ConflictingBarError(existing, candle)
                 continue
-            self._seen.add(dedup)
+            self._seen[dedup] = candle
             self._bars[key].append(candle)
             written += 1
         for key in self._bars:
@@ -145,6 +206,17 @@ class DataCatalog(HistoricalDataProvider):
     @property
     def duplicate_count(self) -> int:
         return self._duplicates
+
+    @property
+    def conflict_count(self) -> int:
+        """Bars rejected for contradicting a bar already stored. Non-zero means
+        the feed is not trustworthy, whatever the completeness figure says."""
+        return len(self._conflicts)
+
+    @property
+    def conflicts(self) -> tuple[tuple[Candle, Candle], ...]:
+        """``(stored, rejected)`` pairs, for diagnosing which feed is lying."""
+        return tuple(self._conflicts)
 
     # --- retrieval ---------------------------------------------------------------
     def load_candles(
@@ -228,6 +300,7 @@ class DataCatalog(HistoricalDataProvider):
                 gap_count=0,
                 largest_gap_ns=0,
                 duplicate_count=0,
+                conflict_count=len(self._conflicts),
                 non_ok_quality={},
             )
 
@@ -255,6 +328,7 @@ class DataCatalog(HistoricalDataProvider):
             gap_count=gap_count,
             largest_gap_ns=largest_gap,
             duplicate_count=self._duplicates,
+            conflict_count=len(self._conflicts),
             non_ok_quality=dict(non_ok),
         )
 
@@ -308,6 +382,7 @@ class DataCatalog(HistoricalDataProvider):
             "bars": sum(len(v) for v in self._bars.values()),
             "instruments": len(self._instruments),
             "duplicates": self._duplicates,
+            "conflicts": len(self._conflicts),
             "vintage_hash": self.vintage_hash,
         }
 

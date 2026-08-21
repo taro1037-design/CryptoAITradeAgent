@@ -25,7 +25,13 @@ from typing import Any
 
 from core.clock import Clock
 from core.domain.enums import CloseType, OrderStatus, PositionSide
-from core.domain.identifiers import ClientOrderId, PositionId, StrategyId, derive_id
+from core.domain.identifiers import (
+    ClientOrderId,
+    DecisionId,
+    PositionId,
+    StrategyId,
+    derive_id,
+)
 from core.domain.primitives import Price, Quantity
 from core.domain.trading import Fill, Order, OrderIntent, Position, RiskDecision, TradeRecord
 from core.events import Event, EventType, MessageBus, Severity
@@ -91,6 +97,11 @@ class ExecutionEngine:
         self._bus = bus
         self.stats = ExecutionStats()
         self.closed_trades: list[TradeRecord] = []
+        # position -> the decision that opened it. Without this the causal chain
+        # breaks at the position boundary: a closed trade could not be traced back
+        # to the reasoning that produced it, so its outcome could not be attributed
+        # to anything (V-04, AUDIT 9).
+        self._position_decisions: dict[PositionId, DecisionId] = {}
         # A fill arrives long after its submission, on a different callback. Without
         # this map the fill would start a new correlation chain and the decision
         # would no longer be traceable end to end (design principle 6).
@@ -326,6 +337,8 @@ class ExecutionEngine:
                 ts_last_update=now,
             )
             self._cache.upsert_position(position)
+            if order is not None and order.decision_id is not None:
+                self._position_decisions[position.position_id] = order.decision_id
             self._emit(
                 EventType.POSITION_UPDATED,
                 correlation,
@@ -394,6 +407,9 @@ class ExecutionEngine:
                         realized_pnl=realized,
                         fees_paid=existing.fees_paid + fill.fee,
                         close_type=CloseType.SIGNAL_EXIT,
+                        decision_id=self._position_decisions.pop(
+                            existing.position_id, None
+                        ),
                     )
                 )
                 self.stats.trades_closed += 1

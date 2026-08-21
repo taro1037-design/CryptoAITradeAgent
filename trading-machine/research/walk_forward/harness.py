@@ -16,6 +16,12 @@ Four leakage controls, each corresponding to a known failure:
    the test set, and it is the most common way ML research overstates.
 3. A **purge gap** separates windows, sized to the feature warm-up, so a feature
    computed at the start of one window cannot read the end of the previous one.
+   ``warmup_bars`` is a *required* argument of both fold builders, and a purge gap
+   smaller than it is refused. It used to default to zero, which meant the control
+   was documented here and absent in practice: with a 260-bar feature warm-up and
+   no gap, ``ema_slow`` at the first validate bar was computed over train+validate
+   and differed from the same feature computed on the validate window alone
+   (V-03).
 4. ``trade`` results are the only reported out-of-sample performance.
 
 Fold-to-fold *dispersion* is a primary output, not a footnote: a strategy whose
@@ -33,7 +39,38 @@ import numpy as np
 
 from core.domain.market import Candle
 
-__all__ = ["Fold", "WalkForwardResult", "expanding_folds", "rolling_folds", "run_walk_forward"]
+__all__ = [
+    "Fold",
+    "WalkForwardResult",
+    "expanding_folds",
+    "resolve_purge_bars",
+    "rolling_folds",
+    "run_walk_forward",
+]
+
+
+def resolve_purge_bars(purge_bars: int | None, warmup_bars: int) -> int:
+    """Validate a requested purge gap against the feature warm-up.
+
+    ``None`` means "size it for me". An explicit value below the warm-up is an
+    error, not a preference: a feature needing ``warmup_bars`` of history at the
+    first bar of a window reads across a shorter gap into the previous window,
+    which is exactly the leak the gap exists to prevent.
+    """
+    if warmup_bars < 0:
+        raise ValueError(f"warmup_bars must be non-negative, got {warmup_bars}")
+    if purge_bars is None:
+        return warmup_bars
+    if purge_bars < 0:
+        raise ValueError(f"purge_bars must be non-negative, got {purge_bars}")
+    if purge_bars < warmup_bars:
+        raise ValueError(
+            f"purge_bars={purge_bars} is smaller than the feature warm-up "
+            f"({warmup_bars} bars); features at the start of a window would be "
+            f"computed from the previous window. Pass purge_bars=None to size it "
+            f"automatically, or state a warm-up the features actually satisfy."
+        )
+    return purge_bars
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,10 +110,17 @@ def rolling_folds(
     train_bars: int,
     validate_bars: int,
     trade_bars: int,
-    purge_bars: int = 0,
+    warmup_bars: int,
+    purge_bars: int | None = None,
     max_folds: int | None = None,
 ) -> list[Fold]:
-    """Fixed-width windows rolled forward. Each fold sees a constant history length."""
+    """Fixed-width windows rolled forward. Each fold sees a constant history length.
+
+    ``warmup_bars`` is the longest warm-up of the features that will be computed
+    inside these windows — ``FeatureSet.warmup_bars``. It is required because the
+    purge gap is meaningless without it.
+    """
+    purge_bars = resolve_purge_bars(purge_bars, warmup_bars)
     folds: list[Fold] = []
     span = train_bars + purge_bars + validate_bars + purge_bars + trade_bars
     if span > n_bars:
@@ -111,10 +155,15 @@ def expanding_folds(
     initial_train_bars: int,
     validate_bars: int,
     trade_bars: int,
-    purge_bars: int = 0,
+    warmup_bars: int,
+    purge_bars: int | None = None,
     max_folds: int | None = None,
 ) -> list[Fold]:
-    """Anchored windows that grow. Each fold sees all history to date."""
+    """Anchored windows that grow. Each fold sees all history to date.
+
+    ``warmup_bars`` is required for the same reason as in ``rolling_folds``.
+    """
+    purge_bars = resolve_purge_bars(purge_bars, warmup_bars)
     folds: list[Fold] = []
     index = 0
     train_end = initial_train_bars
@@ -205,6 +254,7 @@ def run_walk_forward(
     *,
     fit_and_select: Callable[[Sequence[Candle], Sequence[Candle]], dict[str, Any]],
     evaluate: Callable[[Sequence[Candle], dict[str, Any]], dict[str, Any]],
+    warmup_bars: int = 0,
 ) -> WalkForwardResult:
     """Execute a walk-forward run.
 
@@ -214,7 +264,16 @@ def run_walk_forward(
 
     The signature is what enforces the discipline: there is no argument through
     which the trade window could reach selection.
+
+    ``warmup_bars`` is re-checked here against the folds actually supplied, so a
+    hand-built ``Fold`` cannot route around the fold builders (V-03).
     """
+    for fold in folds:
+        if fold.purge_bars < warmup_bars:
+            raise ValueError(
+                f"fold {fold.index} has purge_bars={fold.purge_bars} but the "
+                f"features need {warmup_bars} bars of warm-up"
+            )
     result = WalkForwardResult(folds=list(folds))
     for fold in folds:
         train = fold.slice(candles, "train")
