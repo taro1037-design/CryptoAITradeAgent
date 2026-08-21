@@ -640,3 +640,89 @@ class TestDecisionsAreFullyReconstructible:
         for entry in resolved:
             assert entry.attribution.value
             assert entry.attribution_rationale
+
+
+# ==================================================================================
+# AUDIT 5 — execution under failure
+# ==================================================================================
+
+
+class TestExecutionFailureModes:
+    """Every one of these is a way a venue misbehaves in practice."""
+
+    async def _positioned(self) -> Scenario:
+        scenario = Scenario(trending(280))
+        await scenario.start()
+        await scenario.run(warmup=270)
+        return scenario
+
+    async def test_an_outage_never_produces_a_duplicate_position(self) -> None:
+        scenario = await self._positioned()
+        before = len(scenario.kernel.cache.open_positions())
+        scenario.venue.inject_outage(3 * HOUR)
+        for i in range(280, 285):
+            scenario.clock.set_time(UnixNanos(int(T0) + (i + 1) * HOUR))
+            scenario.trader.ingest(
+                _bars(
+                    scenario.instrument_id,
+                    [scenario.prices[-1]],
+                    start=UnixNanos(int(T0) + i * HOUR),
+                )
+            )
+            scenario.push_book(scenario.prices[-1])
+            await scenario.trader.run_cycle(scenario.instrument_id)
+        after = scenario.kernel.cache.open_positions()
+        keys = [(p.instrument_id, p.strategy_id) for p in after]
+        assert len(keys) == len(set(keys))
+        assert len(after) <= max(before, 1)
+
+    async def test_a_duplicate_fill_is_absorbed_idempotently(self) -> None:
+        scenario = await self._positioned()
+        fills = scenario.kernel.cache.all_fills
+        assert fills, "no fill to duplicate"
+        original = fills[0]
+        position_before = scenario.kernel.cache.net_position(original.instrument_id)
+        for _ in range(10):
+            scenario.kernel.execution_engine.on_fill(original)
+        assert scenario.kernel.cache.net_position(original.instrument_id) == position_before
+
+    async def test_cancelling_a_filled_order_is_refused(self) -> None:
+        scenario = await self._positioned()
+        filled = [o for o in scenario.kernel.cache.orders if o.is_terminal]
+        assert filled, "no terminal order to cancel"
+        ack = await scenario.venue.cancel_order(filled[0].client_order_id)
+        assert not ack.accepted
+
+    async def test_reconciliation_after_an_outage_leaves_state_consistent(self) -> None:
+        scenario = await self._positioned()
+        scenario.venue.inject_outage(HOUR)
+        scenario.clock.set_time(UnixNanos(int(T0) + 300 * HOUR))
+        mass = await scenario.venue.mass_status()
+        report = scenario.kernel.reconciler.reconcile(mass)
+        local = {
+            p.instrument_id: p.signed_quantity
+            for p in scenario.kernel.cache.open_positions()
+        }
+        venue = {p.instrument_id: p.signed_quantity for p in mass.positions}
+        for instrument_id, quantity in venue.items():
+            assert local.get(instrument_id, Decimal(0)) == quantity
+        assert report.positions_checked >= 0
+
+    async def test_a_wide_spread_stops_trading_rather_than_crossing_it(self) -> None:
+        scenario = Scenario(trending(300))
+        await scenario.start()
+        results = await scenario.run(warmup=290, spread_bps=800.0)
+        acted = [r for r in results if r.order_id]
+        denied = [r for r in results if r.deny_reason == "SPREAD_TOO_WIDE"]
+        assert denied or not acted
+
+    async def test_extreme_volatility_does_not_produce_an_impossible_portfolio(
+        self,
+    ) -> None:
+        scenario = Scenario(high_volatility(320, seed=99))
+        await scenario.start()
+        await scenario.run()
+        portfolio = scenario.kernel.cache.portfolio(scenario.clock.timestamp_ns())
+        assert portfolio.cash >= 0
+        assert portfolio.equity >= 0
+        assert all(p.quantity.value > 0 for p in portfolio.open_positions)
