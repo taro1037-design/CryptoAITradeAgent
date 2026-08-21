@@ -74,7 +74,8 @@ def score_text(text: str) -> float:
         return 0.0
     # Bounded by matched-token count, so a long article cannot dominate purely by
     # length. Saturates at +/-1.
-    return max(-1.0, min(1.0, total / max(1, len([t for t in tokens if t in _POSITIVE or t in _NEGATIVE]))))
+    matched = len([t for t in tokens if t in _POSITIVE or t in _NEGATIVE])
+    return max(-1.0, min(1.0, total / max(1, matched)))
 
 
 class LexiconSentimentProvider(SentimentProvider):

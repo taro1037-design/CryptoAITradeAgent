@@ -46,7 +46,7 @@ class TestVenueCapabilities:
     def test_volume_currency_must_be_declared_correctly(self) -> None:
         # Getting this wrong silently corrupts every volume-derived signal, which is
         # why it is validated rather than assumed.
-        with pytest.raises(ValueError, match="base.*quote"):
+        with pytest.raises(ValueError, match=r"base.*quote"):
             VenueCapabilities("x", ohlcv_volume_currency="lots")
 
     def test_defaults_are_conservative(self) -> None:

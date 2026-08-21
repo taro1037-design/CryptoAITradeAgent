@@ -115,7 +115,9 @@ class CCXTMarketDataProvider(MarketDataProvider, OrderBookProvider):
             supports={k: bool(v) for k, v in has.items()},
             # CCXT reports 'emulated' for non-atomic amend; only literal True counts.
             supports_atomic_amend=has.get("editOrder") is True,
-            supports_stop_orders=bool(has.get("createStopOrder") or has.get("createStopLimitOrder")),
+            supports_stop_orders=bool(
+                has.get("createStopOrder") or has.get("createStopLimitOrder")
+            ),
             book_has_checksum=False,
             ohlcv_partial_candle=True,
         )
@@ -396,8 +398,12 @@ class CCXTMarketDataProvider(MarketDataProvider, OrderBookProvider):
                     instrument_id=instrument_id,
                     ts_event=ts_event,
                     ts_init=UnixNanos(max(int(now), int(ts_event))),
-                    price=Price(to_decimal(row.get("price") or 0), inst.price_precision if inst else 8),
-                    size=Quantity(to_decimal(row.get("amount") or 0), inst.size_precision if inst else 8),
+                    price=Price(
+                        to_decimal(row.get("price") or 0), inst.price_precision if inst else 8
+                    ),
+                    size=Quantity(
+                        to_decimal(row.get("amount") or 0), inst.size_precision if inst else 8
+                    ),
                     aggressor_side=OrderSide(side.upper()) if side in ("buy", "sell") else None,
                     trade_id=TradeId(str(row["id"])) if row.get("id") else None,
                     quality=DataQuality.OK if ts_ms else DataQuality.ESTIMATED,

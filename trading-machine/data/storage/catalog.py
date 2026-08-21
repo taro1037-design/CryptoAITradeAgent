@@ -16,6 +16,7 @@ available to a decision made on Monday, even though it describes Monday
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -232,7 +233,7 @@ class DataCatalog(HistoricalDataProvider):
 
         gap_count = 0
         largest_gap = 0
-        for prev, cur in zip(bars, bars[1:], strict=False):
+        for prev, cur in itertools.pairwise(bars):
             delta = int(cur.ts_event) - int(prev.ts_event)
             if delta > expected_interval_ns:
                 gap_count += 1

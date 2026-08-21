@@ -250,6 +250,7 @@ class IngestionService:
         return {
             "totals": self.stats.to_dict(),
             "per_instrument": {
-                str(k): v.to_dict() for k, v in sorted(self.per_instrument.items(), key=lambda kv: str(kv[0]))
+                str(k): v.to_dict()
+                for k, v in sorted(self.per_instrument.items(), key=lambda kv: str(kv[0]))
             },
         }

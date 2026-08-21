@@ -306,7 +306,9 @@ class SentimentScore:
     corpus re-scored last week is irreproducible and nobody notices.
     """
 
-    __slots__ = ("instrument_id", "sample_size", "score", "scorer_version", "ts_available", "ts_event")
+    __slots__ = (
+        "instrument_id", "sample_size", "score", "scorer_version", "ts_available", "ts_event",
+    )
 
     def __init__(
         self,
