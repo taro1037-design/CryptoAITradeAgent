@@ -47,7 +47,8 @@ from risk.kill_switch import KillSwitch, TriggerReason
 from risk.limits import RiskEngine
 from tests.conftest import HOUR, T0
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+# tests/adversarial/x.py -> tests/adversarial -> tests -> trading-machine
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
@@ -98,9 +99,9 @@ class TestAICannotBypassRisk:
         Checked by static import analysis rather than by convention, because a
         convention is exactly what an incautious refactor breaks.
         """
-        ai_root = REPO_ROOT / "trading-machine" / "ai"
-        if not ai_root.exists():  # pragma: no cover - ai package is built in phase 5
-            pytest.skip("ai package not yet present")
+        ai_root = PROJECT_ROOT / "ai"
+        assert ai_root.is_dir(), f"ai package not found at {ai_root}"
+        assert list(ai_root.rglob("*.py")), "no AI modules found to check"
 
         banned = {"OrderIntent", "Order", "RiskDecision", "Fill", "Position"}
         offenders: list[str] = []
@@ -487,9 +488,8 @@ class TestDeterminism:
         """ADR-003, enforced statically rather than by review."""
         offenders: list[str] = []
         for package in ("core", "risk", "execution", "research", "data", "ai"):
-            root = REPO_ROOT / "trading-machine" / package
-            if not root.exists():
-                continue
+            root = PROJECT_ROOT / package
+            assert root.is_dir(), f"package {package} not found at {root}"
             for path in root.rglob("*.py"):
                 if path.name in self.ALLOWED_FILES:
                     continue
@@ -498,7 +498,7 @@ class TestDeterminism:
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                         qualified = ast.unparse(node.func)
                         if any(qualified.endswith(b) for b in self.BANNED):
-                            offenders.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno} {qualified}")
+                            offenders.append(f"{path.relative_to(PROJECT_ROOT)}:{node.lineno} {qualified}")
         assert not offenders, "wall-clock reads outside the Clock port: " + "; ".join(offenders)
 
     def test_identical_backtests_produce_identical_results(
