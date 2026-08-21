@@ -51,6 +51,7 @@ class TriggerReason(StrEnum):
     RATE_CEILING = "RATE_CEILING"
     VENUE_UNREACHABLE = "VENUE_UNREACHABLE"
     REGIME_EXTREME = "REGIME_EXTREME"
+    EXPOSURE_BREACH = "EXPOSURE_BREACH"
     UNEXPLAINED_POSITION = "UNEXPLAINED_POSITION"
 
 
@@ -309,11 +310,18 @@ class KillSwitch:
         max_clock_drift_halt_ns: int = 10_000_000_000,
         reconciliation_ok: bool = True,
         venue_reachable: bool = True,
+        exposure_breach: str = "",
     ) -> TradingState:
         """Evaluate automatic triggers, most severe first.
 
         Ordering matters: a reconciliation mismatch must not be masked by a
         drawdown breach that would only reduce.
+
+        ``exposure_breach`` describes an aggregate limit the *current* portfolio
+        exceeds, as opposed to one an incoming order would exceed. The two are
+        different failures: the risk engine checks orders, and an order-time check
+        cannot stop a book that drifted past its cap because prices moved after the
+        orders were approved (V-09).
         """
         if not reconciliation_ok:
             self.halt(
@@ -343,6 +351,9 @@ class KillSwitch:
             return self.state
         if not venue_reachable:
             self.reduce(TriggerReason.VENUE_UNREACHABLE, "venue unreachable")
+            return self.state
+        if exposure_breach:
+            self.reduce(TriggerReason.EXPOSURE_BREACH, exposure_breach)
             return self.state
         return self.state
 

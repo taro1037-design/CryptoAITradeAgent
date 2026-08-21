@@ -20,18 +20,19 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from ai.decision.gate import AdvisoryGate
 from ai.memory.journal import DecisionJournal, OutcomeEvidence
 from ai.researchers.graph import ResearchGraph
 from apps.kernel import Kernel
-from core.domain.enums import OrderSide, SignalDirection
-from core.domain.identifiers import InstrumentId, IntentId, derive_id
-from core.domain.market import Candle, OrderBook
-from core.domain.portfolio import DecisionRecord
+from core.domain.enums import OrderSide, PositionSide, SignalDirection, TradingState
+from core.domain.identifiers import DecisionId, InstrumentId, IntentId, derive_id
+from core.domain.market import Candle, Instrument, MarketSnapshot, OrderBook
+from core.domain.portfolio import DecisionRecord, Portfolio
 from core.domain.primitives import UnixNanos
-from core.domain.trading import ExecutionConstraints, OrderIntent
+from core.domain.trading import ExecutionConstraints, OrderIntent, Position
 from execution.exchange.simulated import SimulatedVenue
 from research.strategies.base import Strategy, StrategyContext
 from risk.position_sizing import Sizer, SizingContext
@@ -85,6 +86,7 @@ class PaperTrader:
     advisory_gate: AdvisoryGate | None = None
 
     cycles: list[TradingCycleResult] = field(default_factory=list)
+    records: dict[str, DecisionRecord] = field(default_factory=dict)
     _resolved_trades: int = 0
 
     def __post_init__(self) -> None:
@@ -117,6 +119,200 @@ class PaperTrader:
         if isinstance(venue, SimulatedVenue):
             venue.update_book(book)
 
+    async def enforce_exposure(self) -> list[str]:
+        """Bring a book that is over its aggregate limits back under them.
+
+        Detecting a breach is not enough. ``supervise`` moves the system to
+        REDUCING, which stops it *adding* risk — but a strategy that stays long
+        through a rally emits no exit, so the book simply freezes above its cap.
+        The limit has to be enforced by actually selling (V-09).
+
+        Reduce-only orders sized to the excess, largest position first, routed
+        through the risk engine like everything else. Returns the client order ids
+        submitted.
+        """
+        kernel = self.kernel
+        now = kernel.clock.timestamp_ns()
+        portfolio = kernel.cache.portfolio(now)
+        limits = kernel.config.risk
+        if not kernel.portfolio_breaches(portfolio):
+            return []
+
+        excess = max(
+            portfolio.gross_exposure - limits.max_gross_exposure,
+            abs(portfolio.net_exposure) - limits.max_net_exposure,
+            Decimal(0),
+        )
+        submitted: list[str] = []
+        positions = sorted(
+            portfolio.open_positions,
+            key=lambda p: portfolio.exposure_for(p.instrument_id),
+            reverse=True,
+        )
+        for position in positions:
+            instrument = kernel.cache.instrument(position.instrument_id)
+            if instrument is None:
+                continue
+            snapshot = kernel.cache.snapshot(
+                position.instrument_id, now, kernel.config.data.timeframe
+            )
+            price = snapshot.reference_price
+            if price is None or price.value <= 0:
+                continue
+
+            over_instrument = max(
+                portfolio.exposure_for(position.instrument_id)
+                - limits.max_exposure_per_instrument,
+                Decimal(0),
+            )
+            target_notional = max(excess, over_instrument)
+            if target_notional <= 0:
+                continue
+            # Round *up*: rounding down leaves the book fractionally over the cap
+            # and the breach never clears. Then lift to the venue's minimums —
+            # once a book has drifted only slightly over, the excess is often
+            # smaller than one lot, and an order that small is refused. Reducing
+            # by more than strictly needed is safe; staying in breach is not.
+            raw = max(
+                target_notional / price.value,
+                instrument.min_size,
+                instrument.min_notional / price.value,
+            )
+            quantity = instrument.round_quantity_up(min(raw, position.quantity.value))
+            if quantity.is_zero or quantity.value > position.quantity.value:
+                quantity = instrument.round_quantity_down(position.quantity.value)
+            if quantity.is_zero:
+                logger.warning(
+                    "cannot reduce %s: position %s is below the venue minimum",
+                    position.instrument_id,
+                    position.quantity,
+                )
+                continue
+
+            intent = OrderIntent(
+                intent_id=IntentId(
+                    derive_id("deleverage", position.position_id, int(now))
+                ),
+                decision_id=DecisionId(derive_id("deleverage-d", position.position_id, int(now))),
+                strategy_id=self.strategy.strategy_id,
+                instrument_id=position.instrument_id,
+                side=(
+                    OrderSide.SELL
+                    if position.side is PositionSide.LONG
+                    else OrderSide.BUY
+                ),
+                quantity=quantity,
+                constraints=ExecutionConstraints(reduce_only=True),
+                ts_created=now,
+            )
+            verdict = kernel.risk_engine.evaluate(
+                intent, instrument=instrument, snapshot=snapshot, portfolio=portfolio
+            )
+            if not verdict.is_approved:
+                logger.warning(
+                    "deleverage order denied for %s: %s",
+                    position.instrument_id,
+                    verdict.deny_reason,
+                )
+                continue
+            order = await kernel.execution_engine.submit(intent, verdict)
+            submitted.append(str(order.client_order_id))
+            await self._drain_fills()
+
+            excess -= min(target_notional, quantity.value * price.value)
+            portfolio = kernel.cache.portfolio(now)
+            if not kernel.portfolio_breaches(portfolio):
+                break
+        return submitted
+
+    async def _exit_position(
+        self,
+        position: Position,
+        instrument: Instrument,
+        snapshot: MarketSnapshot,
+        portfolio: Portfolio,
+        record: DecisionRecord,
+        result: TradingCycleResult,
+        now: UnixNanos,
+    ) -> TradingCycleResult:
+        """Close a position on a FLAT decision, through the same gates as an entry.
+
+        Reduce-only, full size. It routes through the risk engine like anything
+        else — an exit is still an order, and an order that skipped risk is the one
+        thing this architecture does not allow (ADR-001).
+        """
+        intent = OrderIntent(
+            intent_id=IntentId(derive_id("exit", decision_id := record.decision_id, int(now))),
+            decision_id=decision_id,
+            strategy_id=self.strategy.strategy_id,
+            instrument_id=position.instrument_id,
+            side=OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY,
+            quantity=position.quantity,
+            constraints=ExecutionConstraints(reduce_only=True),
+            ts_created=now,
+        )
+        record = record.model_copy(update={"intent": intent})
+        result.sized_quantity = str(position.quantity)
+
+        verdict = self.kernel.risk_engine.evaluate(
+            intent, instrument=instrument, snapshot=snapshot, portfolio=portfolio
+        )
+        record = record.model_copy(update={"risk_decision": verdict})
+        result.risk_decision = verdict.decision.value
+        result.deny_reason = verdict.deny_reason.value if verdict.deny_reason else None
+        if not verdict.is_approved:
+            result.skipped_reason = "flat decision, exit denied"
+            self._journal(record)
+            self.cycles.append(result)
+            return result
+
+        order = await self.kernel.execution_engine.submit(intent, verdict)
+        result.order_id = str(order.client_order_id)
+        await self._drain_fills()
+
+        updated = self.kernel.cache.order(order.client_order_id)
+        if updated is not None:
+            result.filled = str(updated.filled_quantity)
+            record = record.model_copy(
+                update={
+                    "orders": (updated,),
+                    "fills": self.kernel.cache.fills(order.client_order_id),
+                }
+            )
+        self._journal(record)
+        self.resolve_outcomes()
+        self.cycles.append(result)
+        return result
+
+    async def _drain_fills(self) -> None:
+        """Fold whatever the simulated venue produced back into the cache."""
+        venue = self.kernel.venue
+        if not isinstance(venue, SimulatedVenue):
+            return
+        for fill in await venue.fetch_fills():
+            if not self.kernel.cache.has_seen_trade(str(fill.trade_id)):
+                self.kernel.execution_engine.on_fill(fill)
+
+    def _journal(self, record: DecisionRecord) -> None:
+        """Record a decision in both the journal and the audit index.
+
+        The journal is the learning substrate; ``records`` is the audit trail. They
+        answer different questions and the audit trail must hold every decision,
+        including the ones that never became an order.
+        """
+        self.journal.record(record)
+        self.records[str(record.decision_id)] = record
+
+    def explain(self, decision_id: str) -> dict[str, Any] | None:
+        """The full causal chain for one decision, or None if it is not ours.
+
+        Answers all ten audit questions — what, when, why, which model, which
+        data, which strategy, what risk check, what order, what fill, what
+        outcome — from the stored record (AUDIT 9).
+        """
+        record = self.records.get(decision_id)
+        return record.explain() if record is not None else None
+
     def resolve_outcomes(self) -> int:
         """Close the feedback loop: attach realised outcomes to their decisions.
 
@@ -142,7 +338,7 @@ class PaperTrader:
             entry = self.journal.get(trade.decision_id)
             if entry is None:
                 continue
-            self.journal.resolve(
+            resolved_entry = self.journal.resolve(
                 trade.decision_id,
                 ts_resolved=trade.ts_exit,
                 realised_pnl=trade.net_pnl,
@@ -150,6 +346,23 @@ class PaperTrader:
                 holding_ns=trade.holding_ns,
                 evidence=self._evidence_for(trade),
             )
+            key = str(trade.decision_id)
+            if resolved_entry is not None and key in self.records:
+                self.records[key] = self.records[key].model_copy(
+                    update={
+                        "outcome_resolved": True,
+                        "outcome_pnl": trade.net_pnl,
+                        "outcome_return": float(trade.return_pct),
+                        "outcome_holding_ns": trade.holding_ns,
+                        "outcome_attribution": resolved_entry.attribution.value,
+                        "reflection": resolved_entry.attribution_rationale,
+                        "ts_resolved": trade.ts_exit,
+                        "realized_costs": {
+                            "fees": trade.fees_paid,
+                            "funding": trade.funding_paid,
+                        },
+                    }
+                )
             resolved += 1
         return resolved
 
@@ -246,8 +459,25 @@ class PaperTrader:
             self.cycles.append(result)
             return result
 
-        if not self.kernel.is_tradeable:
-            result.skipped_reason = f"not tradeable: {self.kernel.risk_engine.trading_state.value}"
+        # Aggregate limits and the automatic kill-switch triggers, evaluated
+        # against current state before anything is decided. Order-time checks
+        # cannot see a book that drifted past its caps after approval (V-09/V-10).
+        self.kernel.supervise(
+            daily_realized_pnl=self.kernel.cache.portfolio(now).realized_pnl
+        )
+        await self.enforce_exposure()
+
+        # Deliberately *not* gated on ``is_tradeable``. That property means "may
+        # increase exposure", and using it to skip the whole cycle meant a system
+        # in REDUCING never evaluated its strategy and so could never produce the
+        # exit that REDUCING exists to encourage. The risk engine refuses the
+        # increases; it permits the exits, and it records both (V-09).
+        if not self.kernel.reconciled:
+            result.skipped_reason = "not reconciled with the venue"
+            self.cycles.append(result)
+            return result
+        if self.kernel.risk_engine.trading_state is TradingState.HALTED:
+            result.skipped_reason = "not tradeable: HALTED"
             self.cycles.append(result)
             return result
 
@@ -319,14 +549,26 @@ class PaperTrader:
             trading_state=self.kernel.risk_engine.trading_state,
             decision=decision,
             feature_snapshot=dict(features.values),
+            data_vintage_hash=decision.provenance.data_vintage_hash,
             sizer_id=self.sizer.sizer_id,
+            config_hash=self.kernel.config.config_hash,
         )
 
         if decision.direction is SignalDirection.FLAT:
-            self.journal.record(record)
-            result.skipped_reason = "flat decision"
-            self.cycles.append(result)
-            return result
+            # FLAT means "hold no position", not "do nothing". Treating it as the
+            # latter left the runtime with no exit path at all: positions opened
+            # and were only ever closed by a direction reversal, so a strategy
+            # documented as "long above the cross, flat otherwise" stayed long
+            # through every flat bar it ever produced (V-11).
+            held = portfolio.position_for(instrument_id)
+            if held is None:
+                self._journal(record)
+                result.skipped_reason = "flat decision, no position"
+                self.cycles.append(result)
+                return result
+            return await self._exit_position(
+                held, instrument, snapshot, portfolio, record, result, now
+            )
 
         # --- 4. sizing (an allocation policy, then validated by risk) ------------
         reference = snapshot.reference_price
@@ -347,7 +589,7 @@ class PaperTrader:
         )
         result.sized_quantity = str(quantity)
         if quantity.is_zero:
-            self.journal.record(record)
+            self._journal(record)
             result.skipped_reason = "sizer returned zero"
             self.cycles.append(result)
             return result
@@ -378,7 +620,7 @@ class PaperTrader:
         result.deny_reason = verdict.deny_reason.value if verdict.deny_reason else None
 
         if not verdict.is_approved:
-            self.journal.record(record)
+            self._journal(record)
             self.cycles.append(result)
             return result
 
@@ -387,11 +629,7 @@ class PaperTrader:
         result.order_id = str(order.client_order_id)
 
         # --- 7. fold in whatever the venue did ------------------------------------
-        venue = self.kernel.venue
-        if isinstance(venue, SimulatedVenue):
-            for fill in await venue.fetch_fills():
-                if not self.kernel.cache.has_seen_trade(str(fill.trade_id)):
-                    self.kernel.execution_engine.on_fill(fill)
+        await self._drain_fills()
 
         updated = self.kernel.cache.order(order.client_order_id)
         if updated is not None:
@@ -403,7 +641,7 @@ class PaperTrader:
                 }
             )
 
-        self.journal.record(record)
+        self._journal(record)
         self.resolve_outcomes()
         self.cycles.append(result)
         return result

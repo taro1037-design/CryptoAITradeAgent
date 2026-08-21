@@ -89,6 +89,11 @@ class RiskConfig(_Config):
     # the book is fully priced again. Set False only with a deliberate reason.
     block_new_risk_when_unmarked: bool = True
 
+    # How long REDUCING must hold with its triggering condition clear before the
+    # system returns to ACTIVE on its own. A cooldown, not a delay: without one the
+    # system oscillates across the threshold. HALTED is never auto-cleared.
+    auto_recover_cooldown_ns: int = Field(default=15 * 60 * SECOND_NS, gt=0)
+
     # protections
     stoploss_guard_count: int = Field(default=3, ge=1)
     stoploss_guard_window_ns: int = Field(default=3600 * SECOND_NS, gt=0)

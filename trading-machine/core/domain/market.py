@@ -167,6 +167,22 @@ class Instrument(DomainModel):
         quantum = Decimal(1).scaleb(-self.size_precision)
         return Quantity(dec.quantize(quantum, rounding="ROUND_DOWN"), self.size_precision)
 
+    def round_quantity_up(self, value: Any) -> Quantity:
+        """Round a size up to venue precision, capped by nothing here.
+
+        The mirror of ``round_quantity_down`` and used only for *reductions*, where
+        the asymmetry reverses: rounding a deleveraging sell down leaves the book
+        fractionally over its limit and the breach never clears. Never use this to
+        size an entry.
+        """
+        from core.domain.primitives import to_decimal
+
+        dec = to_decimal(value)
+        if dec <= 0:
+            return Quantity(0, self.size_precision)
+        quantum = Decimal(1).scaleb(-self.size_precision)
+        return Quantity(dec.quantize(quantum, rounding="ROUND_UP"), self.size_precision)
+
     def notional(self, quantity: Quantity, price: Price) -> Decimal:
         """Notional value in quote currency, honouring inverse-contract economics."""
         if self.is_inverse:

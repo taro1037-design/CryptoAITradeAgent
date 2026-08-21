@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from core.clock import Clock, LiveClock, TestClock
@@ -24,6 +25,7 @@ from core.configuration import AppConfig
 from core.domain.enums import Environment, TradingState
 from core.domain.identifiers import InstrumentId
 from core.domain.market import Instrument
+from core.domain.portfolio import Portfolio
 from core.domain.primitives import UnixNanos
 from core.events import InMemoryEventStore, MessageBus
 from core.state import Cache
@@ -200,7 +202,14 @@ class Kernel:
 
     # --- introspection -------------------------------------------------------------
     @property
+    def reconciled(self) -> bool:
+        """Whether local state matches the venue. Nothing may trade before it does."""
+        return self._reconciled
+
+    @property
     def is_tradeable(self) -> bool:
+        """Whether new exposure may be added. Not the same as "may trade at all":
+        a system in REDUCING must still be able to place the orders that reduce."""
         return self._reconciled and self.risk_engine.trading_state.allows_increase
 
     def health(
@@ -235,6 +244,84 @@ class Kernel:
             model_degraded=self.config.ai.enabled and model_degraded,
         )
 
+    def portfolio_breaches(self, portfolio: Portfolio) -> tuple[str, ...]:
+        """Aggregate limits the *current* book exceeds, independent of any order.
+
+        The risk engine validates orders. Nothing it can do stops a book that was
+        inside its limits at approval time and drifted outside them afterwards —
+        prices move, and an approved position grows. Measuring the portfolio itself
+        is the only way to see that (V-09).
+        """
+        limits = self.config.risk
+        breaches: list[str] = []
+        if portfolio.gross_exposure > limits.max_gross_exposure:
+            breaches.append(
+                f"gross exposure {portfolio.gross_exposure:.2f} exceeds "
+                f"{limits.max_gross_exposure:.2f}"
+            )
+        if abs(portfolio.net_exposure) > limits.max_net_exposure:
+            breaches.append(
+                f"net exposure {abs(portfolio.net_exposure):.2f} exceeds "
+                f"{limits.max_net_exposure:.2f}"
+            )
+        for position in portfolio.open_positions:
+            exposure = portfolio.exposure_for(position.instrument_id)
+            if exposure > limits.max_exposure_per_instrument:
+                breaches.append(
+                    f"{position.instrument_id} exposure {exposure:.2f} exceeds "
+                    f"{limits.max_exposure_per_instrument:.2f}"
+                )
+        if portfolio.leverage > limits.max_account_leverage:
+            breaches.append(
+                f"leverage {portfolio.leverage:.2f}x exceeds "
+                f"{limits.max_account_leverage:.2f}x"
+            )
+        return tuple(breaches)
+
+    def supervise(self, *, daily_realized_pnl: Decimal = Decimal(0)) -> TradingState:
+        """Run the automatic kill-switch triggers against current state.
+
+        This must be called on every cycle. ``KillSwitch.evaluate`` implements the
+        drawdown, daily-loss, clock-drift and reconciliation triggers, and before
+        this existed nothing in any runtime invoked it — every automatic protection
+        was reachable only from a test (V-10).
+        """
+        now = self.clock.timestamp_ns()
+        portfolio = self.cache.portfolio(now)
+        limits = self.config.risk
+        equity = portfolio.equity
+        daily_loss_pct = (
+            -daily_realized_pnl / equity if equity > 0 and daily_realized_pnl < 0 else Decimal(0)
+        )
+        breaches = self.portfolio_breaches(portfolio)
+        state = self.kill_switch.evaluate(
+            drawdown=portfolio.drawdown,
+            daily_loss_pct=daily_loss_pct,
+            max_drawdown_pct=limits.max_drawdown_pct,
+            daily_loss_limit_pct=limits.daily_loss_limit_pct,
+            clock_drift_ns=int(self.metrics.snapshot()["gauges"].get("clock_drift_ns", 0)),
+            max_clock_drift_halt_ns=limits.max_clock_drift_halt_ns,
+            reconciliation_ok=self._reconciled,
+            exposure_breach="; ".join(breaches),
+        )
+        # A momentary breach must not latch the system off. A single bar 0.04%
+        # over a per-instrument cap once put the runtime into REDUCING for the
+        # rest of the session, holding a position it then had no way to exit.
+        # HALTED is deliberately excluded: clearing a halt needs a named human.
+        if not breaches and state is TradingState.REDUCING:
+            self.kill_switch.try_auto_recover(
+                cooldown_ns=limits.auto_recover_cooldown_ns,
+                conditions_clear=(
+                    self._reconciled
+                    and portfolio.drawdown <= limits.max_drawdown_pct
+                    and daily_loss_pct <= limits.daily_loss_limit_pct
+                ),
+            )
+        state = self.kill_switch.state
+        if state is not self.risk_engine.trading_state:
+            self.risk_engine.set_trading_state(state)
+        return state
+
     def performance(self) -> Any:
         now = self.clock.timestamp_ns()
         return build_performance(
@@ -253,6 +340,9 @@ class Kernel:
             "risk": self.risk_engine.stats(),
             "execution": self.execution_engine.stats.to_dict(),
             "kill_switch": self.kill_switch.stats(),
+            "portfolio_breaches": list(
+                self.portfolio_breaches(self.cache.portfolio(self.clock.timestamp_ns()))
+            ),
             "bus": self.bus.stats(),
         }
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any
+from typing import Any, ClassVar
 
 from pydantic import Field
 
@@ -210,6 +210,13 @@ class DecisionRecord(DomainModel):
 
     # --- validation ---
     risk_decision: RiskDecision | None = None
+    config_hash: str = Field(
+        default="",
+        description=(
+            "Content hash of the configuration in force. Without it, 'why did this "
+            "order pass?' is answered by whatever the config file says today."
+        ),
+    )
 
     # --- execution ---
     orders: tuple[Order, ...] = ()
@@ -226,6 +233,7 @@ class DecisionRecord(DomainModel):
     outcome_pnl: Decimal | None = None
     outcome_return: float | None = None
     outcome_holding_ns: int | None = None
+    outcome_attribution: str = ""
     reflection: str = ""
     ts_resolved: UnixNanos | None = None
 
@@ -246,28 +254,126 @@ class DecisionRecord(DomainModel):
         return tuple(o.client_order_id for o in self.orders)
 
     def explain(self) -> dict[str, Any]:
-        """A flat, human-auditable summary of the whole causal chain."""
+        """The whole causal chain, reconstructed from one row.
+
+        Structured by the eleven questions an audit has to be able to answer about
+        any decision the system made. Each key is one of them, and each is filled
+        from data the record already carries — nothing here is recomputed, so what
+        this returns is what was true at the time rather than what would be true
+        now (AUDIT 9).
+        """
+        decision = self.decision
+        provenance = decision.provenance if decision else None
         rd = self.risk_decision
         return {
-            "decision_id": str(self.decision_id),
-            "ts": self.ts_decision.to_iso(),
-            "instrument": str(self.instrument_id),
-            "strategy": str(self.strategy_id),
-            "direction": self.decision.direction.value if self.decision else None,
-            "conviction": self.decision.conviction if self.decision else None,
-            "used_advisory": self.decision.used_advisory if self.decision else False,
-            "score_breakdown": (
-                dict(self.decision.provenance.score_breakdown) if self.decision else {}
-            ),
-            "requested_qty": str(self.intent.quantity) if self.intent else None,
-            "risk_decision": rd.decision.value if rd else None,
-            "approved_qty": str(rd.approved_quantity) if rd and rd.approved_quantity else None,
-            "deny_reason": rd.deny_reason.value if rd and rd.deny_reason else None,
-            "checks_failed": [c.name for c in rd.failed_checks] if rd else [],
-            "orders": [str(o.client_order_id) for o in self.orders],
-            "fills": len(self.fills),
-            "filled_qty": str(sum((f.quantity.value for f in self.fills), Decimal(0))),
-            "costs": {k: str(v) for k, v in self.realized_costs.items()},
-            "outcome_pnl": str(self.outcome_pnl) if self.outcome_pnl is not None else None,
-            "reflection": self.reflection,
+            "what": {
+                "decision_id": str(self.decision_id),
+                "direction": decision.direction.value if decision else None,
+                "conviction": decision.conviction if decision else None,
+                "requested_qty": str(self.intent.quantity) if self.intent else None,
+                "sizer": self.sizer_id,
+            },
+            "when": {
+                "ts_decision": self.ts_decision.to_iso(),
+                "ts_decision_ns": int(self.ts_decision),
+                "ts_resolved": self.ts_resolved.to_iso() if self.ts_resolved else None,
+                "latency_ns": dict(self.latency_ns),
+            },
+            "why": {
+                "rationale": decision.rationale if decision else "",
+                "score_breakdown": dict(provenance.score_breakdown) if provenance else {},
+                "signal_ids": list(provenance.signal_ids) if provenance else [],
+                "used_advisory": decision.used_advisory if decision else False,
+            },
+            "which_model": {
+                "prediction_ids": list(provenance.prediction_ids) if provenance else [],
+                "advisory_ids": (
+                    [str(a) for a in provenance.advisory_ids] if provenance else []
+                ),
+                "feature_set_version": provenance.feature_set_version if provenance else "",
+            },
+            "which_data": {
+                "data_vintage_hash": self.data_vintage_hash
+                or (provenance.data_vintage_hash if provenance else ""),
+                "mark_price": str(self.mark_price) if self.mark_price is not None else None,
+                "data_quality": self.data_quality.value,
+                "feature_snapshot": dict(self.feature_snapshot),
+            },
+            "which_strategy": {
+                "strategy_id": str(self.strategy_id),
+                "instrument_id": str(self.instrument_id),
+                "trading_state": self.trading_state.value,
+            },
+            "what_risk_check": {
+                "config_hash": self.config_hash,
+                "verdict": rd.decision.value if rd else None,
+                "approved_qty": str(rd.approved_quantity) if rd and rd.approved_quantity else None,
+                "deny_reason": rd.deny_reason.value if rd and rd.deny_reason else None,
+                # Every check, not only the failures: a limit passed at 99%
+                # utilisation is the interesting one.
+                "checks": (
+                    [
+                        {
+                            "name": c.name,
+                            "passed": c.passed,
+                            "observed": c.observed,
+                            "limit": c.limit,
+                            "detail": c.detail,
+                        }
+                        for c in rd.checks_run
+                    ]
+                    if rd
+                    else []
+                ),
+            },
+            "what_order": [
+                {
+                    "client_order_id": str(o.client_order_id),
+                    "status": o.status.value,
+                    "side": o.side.value,
+                    "type": o.order_type.value,
+                    "quantity": str(o.quantity),
+                    "limit_price": str(o.limit_price) if o.limit_price else None,
+                    "attempt": o.attempt,
+                    "reject_reason": o.reject_reason,
+                }
+                for o in self.orders
+            ],
+            "what_fill": [
+                {
+                    "trade_id": str(f.trade_id),
+                    "ts": f.ts_event.to_iso(),
+                    "price": str(f.price),
+                    "quantity": str(f.quantity),
+                    "fee": str(f.fee),
+                    "liquidity": f.liquidity_side.value,
+                }
+                for f in self.fills
+            ],
+            "what_outcome": {
+                "resolved": self.outcome_resolved,
+                "pnl": str(self.outcome_pnl) if self.outcome_pnl is not None else None,
+                "return": self.outcome_return,
+                "holding_ns": self.outcome_holding_ns,
+                "attribution": self.outcome_attribution,
+                "reflection": self.reflection,
+                "equity_before": str(self.equity_before),
+                "equity_after": (
+                    str(self.equity_after) if self.equity_after is not None else None
+                ),
+                "realized_costs": {k: str(v) for k, v in self.realized_costs.items()},
+            },
         }
+
+    AUDIT_QUESTIONS: ClassVar[tuple[str, ...]] = (
+        "what",
+        "when",
+        "why",
+        "which_model",
+        "which_data",
+        "which_strategy",
+        "what_risk_check",
+        "what_order",
+        "what_fill",
+        "what_outcome",
+    )
