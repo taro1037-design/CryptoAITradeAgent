@@ -32,6 +32,7 @@ from typing import Any
 from core.domain.identifiers import DecisionId, InstrumentId, StrategyId
 from core.domain.portfolio import DecisionRecord
 from core.domain.primitives import UnixNanos
+from core.domain.text import render_model_text, sanitize_model_text
 
 __all__ = [
     "DecisionJournal",
@@ -302,12 +303,13 @@ class JournalEntry:
         # The attribution travels with the outcome, always. A lesson rendered as a
         # bare "LONG -> -2.1%" invites exactly one reading, and it is usually the
         # wrong one (V-04).
+        lesson = render_model_text(self.reflection, author="reflection") or "(none)"
         if not full:
-            return f"{head} {self.reflection}"
+            return f"{head} {lesson}"
         return (
             f"{head}\n  rationale: {self.rationale}"
             f"\n  cause: {self.attribution_rationale or 'not attributed'}"
-            f"\n  lesson: {self.reflection}"
+            f"\n  lesson: {lesson}"
         )
 
 
@@ -376,7 +378,9 @@ class DecisionJournal:
         entry.realised_pnl = realised_pnl
         entry.realised_return = realised_return
         entry.holding_ns = holding_ns
-        entry.reflection = reflection.strip()[:MAX_REFLECTION_CHARS]
+        entry.reflection = sanitize_model_text(
+            reflection, max_chars=MAX_REFLECTION_CHARS
+        )
         entry.evidence = evidence
         entry.attribution, entry.attribution_rationale = attribute_outcome(
             realised_return, evidence
@@ -389,7 +393,9 @@ class DecisionJournal:
         if entry is None or entry.state is not OutcomeState.PENDING:
             return None
         entry.state = OutcomeState.ABANDONED
-        entry.reflection = f"abandoned: {reason}"[:MAX_REFLECTION_CHARS]
+        entry.reflection = sanitize_model_text(
+            f"abandoned: {reason}", max_chars=MAX_REFLECTION_CHARS
+        )
         return entry
 
     # --- reads -----------------------------------------------------------------------

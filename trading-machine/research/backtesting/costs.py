@@ -17,10 +17,17 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum, unique
 
+from core.configuration.config import ExecutionConfig
 from core.domain.enums import LiquiditySide, OrderSide
-from core.domain.market import Candle, OrderBook
+from core.domain.market import Candle, Instrument, OrderBook
 
-__all__ = ["ExecutionOutcome", "FillModel", "FillModelConfig", "RejectReason"]
+__all__ = [
+    "ExecutionOutcome",
+    "FillModel",
+    "FillModelConfig",
+    "FundingModel",
+    "RejectReason",
+]
 
 
 @unique
@@ -87,6 +94,45 @@ class FillModelConfig:
             value = getattr(self, name)
             if not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1], got {value}")
+
+    @classmethod
+    def from_settings(
+        cls, execution: ExecutionConfig, instrument: Instrument | None = None
+    ) -> FillModelConfig:
+        """Derive simulation assumptions from configuration. The single source.
+
+        Backtest and paper both simulate fills, and a difference between the two
+        is a difference in what "the same strategy" means — a backtest at 10bps of
+        slippage and a paper run at 5bps are not comparable, and the divergence is
+        invisible in both results. The two paths used to build this config
+        separately and copy over different subsets of the fields (V-07). They now
+        derive it here, so parity holds by construction rather than by review.
+
+        Instrument fees override the configured defaults where an instrument is
+        known: the venue's actual fee schedule beats a global default.
+        """
+        return cls(
+            maker_fee=(
+                instrument.maker_fee if instrument is not None else execution.default_maker_fee
+            ),
+            taker_fee=(
+                instrument.taker_fee if instrument is not None else execution.default_taker_fee
+            ),
+            max_book_participation=execution.max_book_participation,
+            liquidity_consumption=execution.liquidity_consumption,
+            reject_probability=execution.reject_probability,
+            partial_fill_probability=execution.partial_fill_probability,
+            latency_submit_ns=execution.latency_submit_ns,
+            latency_fill_ns=execution.latency_fill_ns,
+        )
+
+    def divergence_from(self, other: FillModelConfig) -> dict[str, tuple[str, str]]:
+        """Fields where two simulation configs disagree. Empty means comparable."""
+        return {
+            f: (str(getattr(self, f)), str(getattr(other, f)))
+            for f in self.__slots__
+            if getattr(self, f) != getattr(other, f)
+        }
 
 
 class FillModel:
@@ -281,3 +327,56 @@ class FillModel:
             latency_ns=latency,
             slippage_bps=self.config.fixed_slippage_bps,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class FundingModel:
+    """Periodic funding on a perpetual position.
+
+    A perpetual charges funding every interval — commonly every eight hours — and
+    the payment flows from longs to shorts when the rate is positive. Over a
+    multi-month backtest this is not a rounding error: at 0.01% per 8h it is
+    roughly 11% a year against a permanently long book, which is larger than most
+    strategies' entire edge.
+
+    The engine previously ran perpetuals with funding identically zero and no
+    guard, so a perpetual backtest silently omitted its largest recurring cost
+    (V-05). A perpetual now cannot be backtested without one of these.
+
+    Supply either ``rates`` (observed history, keyed by funding timestamp in
+    nanoseconds) or ``flat_rate`` (an explicit assumption). ``rates`` wins where
+    both are present and a timestamp is found; ``flat_rate`` covers the gaps.
+    Providing neither is legitimate only as ``FundingModel(flat_rate=Decimal(0))``
+    — a deliberate, visible assumption of zero rather than an accidental one.
+    """
+
+    rates: dict[int, Decimal] | None = None
+    flat_rate: Decimal = Decimal(0)
+    tolerance_ns: int = 60_000_000_000
+    """How close an observed funding timestamp must be to count as the same event."""
+
+    def rate_at(self, ts_ns: int) -> Decimal:
+        """The funding rate applying at ``ts_ns``. Never raises; falls back to flat."""
+        if not self.rates:
+            return self.flat_rate
+        exact = self.rates.get(ts_ns)
+        if exact is not None:
+            return exact
+        nearest = min(self.rates, key=lambda k: abs(k - ts_ns))
+        if abs(nearest - ts_ns) <= self.tolerance_ns:
+            return self.rates[nearest]
+        return self.flat_rate
+
+    def payments_between(
+        self, start_ns: int, end_ns: int, interval_ns: int
+    ) -> list[tuple[int, Decimal]]:
+        """Funding events in ``(start_ns, end_ns]``, as ``(timestamp, rate)``.
+
+        Aligned to the epoch on the interval boundary, which is how venues schedule
+        them — not to the position's entry, which would make the cost depend on
+        when the backtest happened to start.
+        """
+        if interval_ns <= 0 or end_ns <= start_ns:
+            return []
+        first = ((start_ns // interval_ns) + 1) * interval_ns
+        return [(ts, self.rate_at(ts)) for ts in range(first, end_ns + 1, interval_ns)]

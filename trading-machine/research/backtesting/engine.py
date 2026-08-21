@@ -25,6 +25,7 @@ from typing import Any
 from core.clock import TestClock
 from core.domain.enums import (
     CloseType,
+    InstrumentKind,
     OrderSide,
     PositionSide,
     SignalDirection,
@@ -34,7 +35,7 @@ from core.domain.market import Candle, Instrument, MarketSnapshot
 from core.domain.portfolio import DecisionRecord
 from core.domain.primitives import Price, Quantity, UnixNanos
 from core.domain.trading import TradeRecord
-from research.backtesting.costs import FillModel, FillModelConfig
+from research.backtesting.costs import FillModel, FillModelConfig, FundingModel
 from research.features.store import FeatureVector
 from research.strategies.base import Strategy, StrategyContext
 
@@ -51,6 +52,19 @@ class BacktestConfig:
     position_fraction: Decimal = Decimal("0.20")
     max_positions: int = 5
     allow_short: bool = False
+    funding: FundingModel | None = None
+    """Required for PERPETUAL instruments. See ``FundingModel`` and V-05."""
+
+    def __post_init__(self) -> None:
+        if not 0 < self.position_fraction <= 1:
+            # The engine is cash-only: it never borrows, so it also never models
+            # margin, maintenance requirements, or liquidation. A fraction above 1
+            # would simulate leverage the engine cannot price the risk of.
+            raise ValueError(
+                f"position_fraction must be in (0, 1]; got {self.position_fraction}. "
+                f"The backtest engine is cash-only and does not model margin or "
+                f"liquidation, so it must not be asked to simulate leverage."
+            )
 
 
 @dataclass
@@ -62,6 +76,7 @@ class _OpenPosition:
     ts_entry: UnixNanos
     fees: Decimal
     decision_id: DecisionId
+    funding: Decimal = Decimal(0)
 
 
 @dataclass
@@ -78,6 +93,8 @@ class BacktestResult:
     total_slippage_cost: Decimal = Decimal(0)
     rejected_orders: int = 0
     partial_fills: int = 0
+    total_funding: Decimal = Decimal(0)
+    funding_events: int = 0
     bars_processed: int = 0
     warmup_bars_skipped: int = 0
     data_vintage_hash: str = ""
@@ -110,6 +127,8 @@ class BacktestResult:
             "final_equity": str(self.final_equity),
             "total_return": f"{float(self.total_return):.4%}",
             "total_fees": str(self.total_fees),
+            "total_funding": str(self.total_funding),
+            "funding_events": self.funding_events,
             "rejected_orders": self.rejected_orders,
             "partial_fills": self.partial_fills,
             "data_vintage": self.data_vintage_hash,
@@ -128,6 +147,18 @@ class BacktestEngine:
         self.strategy = strategy
         self.instrument = instrument
         self.config = config or BacktestConfig()
+        if instrument.kind is InstrumentKind.PERPETUAL and self.config.funding is None:
+            # Refusing beats reporting a perpetual backtest with funding silently
+            # set to zero. An explicit FundingModel(flat_rate=0) is still available
+            # — the point is that the assumption has to be stated (V-05).
+            raise ValueError(
+                f"{instrument.instrument_id} is a PERPETUAL and funding is its "
+                f"largest recurring cost. Supply BacktestConfig(funding=FundingModel(...)) "
+                f"with observed rates, or FundingModel(flat_rate=Decimal(0)) to state "
+                f"a zero-funding assumption deliberately."
+            )
+        if instrument.kind is InstrumentKind.FUTURE and self.config.funding is not None:
+            raise ValueError("dated FUTURE instruments do not pay perpetual funding")
         self.fill_model = FillModel(self.config.fill_model, seed=self.config.seed)
 
     def run(
@@ -165,6 +196,16 @@ class BacktestEngine:
                 ),
                 "reject_probability": self.config.fill_model.reject_probability,
                 "warmup_bars": self.strategy.warmup_bars,
+                "instrument_kind": self.instrument.kind.value,
+                "funding_model": (
+                    "observed_rates"
+                    if self.config.funding and self.config.funding.rates
+                    else (
+                        f"flat_{self.config.funding.flat_rate}"
+                        if self.config.funding
+                        else "n/a (not a perpetual)"
+                    )
+                ),
             },
         )
 
@@ -185,7 +226,14 @@ class BacktestEngine:
                     direction, record, candle, cash, position, result
                 )
 
-            # --- 2. mark to market -------------------------------------------------
+            # --- 2. funding on any open perpetual position -------------------------
+            if position is not None and i > 0:
+                cash, position = self._charge_funding(
+                    position, int(ordered[i - 1].ts_close), int(candle.ts_close),
+                    candle, cash, result,
+                )
+
+            # --- 3. mark to market -------------------------------------------------
             equity = cash
             if position is not None:
                 equity += (
@@ -196,7 +244,7 @@ class BacktestEngine:
             result.equity_curve.append((int(candle.ts_close), equity))
             result.bars_processed += 1
 
-            # --- 3. decide from data available at this bar's close ------------------
+            # --- 4. decide from data available at this bar's close ------------------
             vector = vectors[i]
             if not vector.warmup_satisfied:
                 result.warmup_bars_skipped += 1
@@ -231,6 +279,38 @@ class BacktestEngine:
         return result
 
     # --- helpers ------------------------------------------------------------------
+    def _charge_funding(
+        self,
+        position: _OpenPosition,
+        start_ns: int,
+        end_ns: int,
+        candle: Candle,
+        cash: Decimal,
+        result: BacktestResult,
+    ) -> tuple[Decimal, _OpenPosition]:
+        """Debit funding for every funding event inside this bar.
+
+        Longs pay shorts when the rate is positive, which is the usual state of a
+        contango market, so a permanently long perpetual book bleeds funding
+        whether or not the strategy is right.
+        """
+        funding = self.config.funding
+        interval = self.instrument.funding_interval_ns
+        if funding is None or interval is None:
+            return cash, position
+        total = Decimal(0)
+        events = 0
+        for _ts, rate in funding.payments_between(start_ns, end_ns, interval):
+            notional = position.quantity * candle.close.value
+            total += notional * rate * Decimal(position.side.sign)
+            events += 1
+        if events == 0:
+            return cash, position
+        result.total_funding += total
+        result.funding_events += events
+        position.funding += total
+        return cash - total, position
+
     @staticmethod
     def _is_actionable(direction: SignalDirection, position: _OpenPosition | None) -> bool:
         """Whether a decision changes the position. Avoids churning on no-ops."""
@@ -373,6 +453,7 @@ class BacktestEngine:
                 ts_exit=candle.ts_close,
                 realized_pnl=gross,
                 fees_paid=position.fees + fee,
+                funding_paid=position.funding,
                 close_type=close_type,
                 decision_id=position.decision_id,
             )

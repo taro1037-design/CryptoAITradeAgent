@@ -130,6 +130,7 @@ def backtest(
         audit_feature_set,
         compute_metrics,
     )
+    from research.backtesting.costs import FillModelConfig
     from research.strategies import BuyAndHold, EMACrossStrategy, RSIMeanReversionStrategy
 
     cfg = _load(config_path)
@@ -169,7 +170,12 @@ def backtest(
     result = BacktestEngine(
         engine_strategy,
         instrument,
-        BacktestConfig(starting_cash=cfg.starting_cash, seed=seed),
+        BacktestConfig(
+            starting_cash=cfg.starting_cash,
+            seed=seed,
+            # Same derivation the paper runtime uses, so the two are comparable.
+            fill_model=FillModelConfig.from_settings(cfg.execution, instrument),
+        ),
     ).run(candles, data_vintage_hash=catalog.vintage_hash)
 
     metrics = compute_metrics(
@@ -238,12 +244,7 @@ def paper(
         config=SimulatedVenueConfig(
             starting_balance=cfg.starting_cash,
             seed=cfg.seed,
-            fill_model=FillModelConfig(
-                maker_fee=instrument.maker_fee,
-                taker_fee=instrument.taker_fee,
-                max_book_participation=cfg.execution.max_book_participation,
-                liquidity_consumption=cfg.execution.liquidity_consumption,
-            ),
+            fill_model=FillModelConfig.from_settings(cfg.execution, instrument),
         ),
         instruments={instrument.instrument_id: instrument},
     )

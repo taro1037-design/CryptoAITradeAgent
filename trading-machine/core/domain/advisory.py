@@ -16,12 +16,13 @@ from __future__ import annotations
 
 from typing import Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from core.domain.enums import AdvisoryView
 from core.domain.identifiers import AdvisoryId, InstrumentId
 from core.domain.market import DomainModel
 from core.domain.primitives import UnixNanos
+from core.domain.text import sanitize_model_lines, sanitize_model_text
 
 __all__ = ["AdvisoryPacket", "AgentReport", "EvidenceRef"]
 
@@ -39,6 +40,11 @@ class EvidenceRef(DomainModel):
     instrument_id: InstrumentId | None = None
     ts_event: UnixNanos | None = None
     summary: str = ""
+
+    @field_validator("summary", mode="after")
+    @classmethod
+    def _sanitize(cls, v: str) -> str:
+        return sanitize_model_text(v, max_chars=400)
 
 
 class AgentReport(DomainModel):
@@ -63,6 +69,16 @@ class AgentReport(DomainModel):
         description="True when the agent failed and returned a neutral fallback",
     )
 
+    @field_validator("findings", mode="after")
+    @classmethod
+    def _sanitize_findings(cls, v: str) -> str:
+        return sanitize_model_text(v)
+
+    @field_validator("invalidating_conditions", mode="after")
+    @classmethod
+    def _sanitize_conditions(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        return sanitize_model_lines(v)
+
 
 class AdvisoryPacket(DomainModel):
     """The only type Ring 4 may emit toward Ring 3.
@@ -86,11 +102,27 @@ class AdvisoryPacket(DomainModel):
     expected_risk: float = Field(default=0.0, ge=0.0, description="Fractional stdev")
     time_horizon_ns: int = Field(gt=0)
 
-    thesis: str = Field(default="", description="Human-readable. Never machine-parsed.")
+    thesis: str = Field(
+        default="",
+        description=(
+            "Human-readable. Never machine-parsed, and sanitised on construction: "
+            "a model cannot use it to forge a log line or repaint a terminal (V-06)."
+        ),
+    )
     invalidating_conditions: tuple[str, ...] = ()
     citations: tuple[EvidenceRef, ...] = ()
     reports: tuple[AgentReport, ...] = ()
     degraded: bool = False
+
+    @field_validator("thesis", mode="after")
+    @classmethod
+    def _sanitize_thesis(cls, v: str) -> str:
+        return sanitize_model_text(v)
+
+    @field_validator("invalidating_conditions", mode="after")
+    @classmethod
+    def _sanitize_conditions(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        return sanitize_model_lines(v)
 
     @model_validator(mode="after")
     def _check_window(self) -> Self:
