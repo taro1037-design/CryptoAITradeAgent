@@ -241,13 +241,50 @@ measuring honestly, not evidence that anything makes money.
 
 ---
 
+## Adversarial audit (post-build)
+
+An independent adversarial audit found and fixed **twelve** vulnerabilities, one
+critical. The full record is in `RED_TEAM_REPORT.md`; readiness by category is in
+`PRODUCTION_READINESS.md`; the remaining gaps are in `KNOWN_FAILURES.md`.
+
+Changes made to the implementation as a result:
+
+- `Portfolio` values unmarked positions at entry price so exposure limits cannot
+  silently disappear, and reports `unmarked_positions` / `unmarked_exposure`.
+- New `MarkIntegrityCheck` (16 risk checks now) refuses new risk on an unpriced book.
+- `Kernel.portfolio_breaches` and `Kernel.supervise` enforce aggregate limits and
+  run the automatic kill-switch triggers **every cycle** — they were previously
+  never invoked by any runtime.
+- `PaperTrader.enforce_exposure` actively sells into a limit breach; `PaperTrader`
+  closes positions on a FLAT decision, which it previously ignored entirely.
+- `DataCatalog` raises `ConflictingBarError` on contradictory bars.
+- `rolling_folds` / `expanding_folds` require `warmup_bars` and validate the purge
+  gap against it.
+- `FundingModel` charges perpetual funding; a perpetual cannot be backtested without
+  one, and the cash-only engine refuses `position_fraction > 1`.
+- The decision journal attributes outcomes across six failure modes and excludes
+  non-decision outcomes from training labels and calibration.
+- Model prose is sanitised at the domain boundary and attributed when rendered.
+- `FillModelConfig.from_settings` is the single source of simulation assumptions.
+- `Order` carries its `decision_id`; `DecisionRecord.explain()` answers all ten audit
+  questions; `PaperTrader.explain(decision_id)` exposes it.
+
+Item 10 above (coverage) predates the audit and has not been re-measured.
+
+---
+
 ## Verification
 
 ```bash
 cd trading-machine
-make test        # 476 passed
+make test        # 568 passed
 make lint        # ruff: all checks passed
-make typecheck   # mypy --strict: no issues in 98 source files
-make adversarial # 37 containment tests
+make typecheck   # mypy --strict: no issues in 99 source files
+make adversarial # 128 tests: containment, red team, scenarios
+make scenarios   # the ten paper-trading scenarios
+make benchmark   # per-stage cycle latency
 make audit       # bias audits pass on the shipped feature set
 ```
+
+**Mode: PAPER. Live trading is disabled and requires the human-gated process in
+`GO_LIVE_CHECKLIST.md`.**

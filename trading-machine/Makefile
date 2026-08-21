@@ -2,7 +2,7 @@
 PY := .venv/bin/python
 VENV := .venv
 
-.PHONY: help setup test lint typecheck backtest paper dashboard health audit clean docker-build docker-paper check
+.PHONY: help setup test lint typecheck backtest paper dashboard health audit benchmark scenarios adversarial clean docker-build docker-paper check
 
 help: ## Show available commands
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "};{printf "  \033[36m%-16s\033[0m %s\n",$$1,$$2}'
@@ -22,6 +22,12 @@ test-cov: ## Run tests with coverage
 
 adversarial: ## Run only the adversarial containment suite
 	$(PY) -m pytest tests/adversarial/ -v
+
+scenarios: ## Run the deterministic paper-trading scenario suite
+	$(PY) -m pytest tests/adversarial/test_scenarios.py -v
+
+benchmark: ## Measure per-stage latency of the trading cycle
+	PYTHONPATH=. $(PY) scripts/benchmark.py
 
 lint: ## Lint and format-check
 	$(PY) -m ruff check .
