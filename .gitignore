@@ -11,3 +11,4 @@ build/
 dist/
 trading-machine/storage/
 .env
+trading-machine/storage/market/
